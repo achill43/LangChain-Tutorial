@@ -7,7 +7,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
-from langgraph.prebuilt import create_react_agent
+from langgraph.prebuilt import ToolNode, create_react_agent
 
 load_dotenv()
 
@@ -26,7 +26,7 @@ if not github_token:
 # The pull request under review
 OWNER = "achill43"
 REPO = "STO_Project"
-PULL_NUMBER = 2
+PULL_NUMBER = 7
 
 # GitHub times out serving a review that carries too many inline comments.
 MAX_INLINE_COMMENTS = 15
@@ -84,6 +84,42 @@ async def commentable_lines(tools):
             allowed[changed_file["filename"]] = added_lines(patch)
 
     return allowed
+
+
+async def head_sha(tools):
+    """The commit the pull request currently points at."""
+    result = await tools["get_pull_request"].ainvoke(
+        {"owner": OWNER, "repo": REPO, "pull_number": PULL_NUMBER}
+    )
+    return unwrap(result)["head"]["sha"]
+
+
+def describe_tool_error(exc):
+    """Turn a failed tool call into something the model can react to."""
+    return (
+        f"The tool call failed: {exc}. Do not retry it with the same arguments. "
+        "Work from the diff you already have, or move on to the next step."
+    )
+
+
+def guard_file_contents(tool, commit):
+    """Read files from the pull request's own commit, not the default branch.
+
+    get_file_contents defaults to the repository's default branch, where files
+    the pull request *adds* do not exist yet -- GitHub answers "Resource not
+    found" and the run dies. Pinning the PR head makes new files readable.
+    """
+
+    async def read_file(**kwargs):
+        kwargs.setdefault("branch", commit)
+        return await tool.ainvoke(kwargs)
+
+    return StructuredTool.from_function(
+        coroutine=read_file,
+        name=tool.name,
+        description=tool.description,
+        args_schema=tool.args_schema,
+    )
 
 
 def guard_review_tool(tool, allowed, review_list_tool):
@@ -170,7 +206,8 @@ def guard_review_tool(tool, allowed, review_list_tool):
 
 
 async def main():
-    model = ChatOpenAI(api_key=api_key, model="gpt-5o", temperature=0.2)
+    # GPT-5 and later are reasoning models: they reject temperature with a 400.
+    model = ChatOpenAI(api_key=api_key, model="gpt-5.5")
 
     client = MultiServerMCPClient(
         {
@@ -198,6 +235,9 @@ async def main():
         allowed,
         tools["get_pull_request_reviews"],
     )
+
+    commit = await head_sha(tools)
+    tools["get_file_contents"] = guard_file_contents(tools["get_file_contents"], commit)
 
     # Enhanced System Prompt with explicit instructions for inline review comments
     system_prompt = SystemMessage(
@@ -227,7 +267,12 @@ async def main():
         )
     )
 
-    agent = create_react_agent(model, list(tools.values()), prompt=system_prompt)
+    # Hand API errors back to the model as text. By default only bad-argument
+    # errors are recoverable and anything else -- a 404, a rate limit -- escapes
+    # the graph and kills the whole run on a single failed call.
+    tool_node = ToolNode(list(tools.values()), handle_tool_errors=describe_tool_error)
+
+    agent = create_react_agent(model, tool_node, prompt=system_prompt)
 
     # Prompt forcing granular inline analysis
     user_request = (

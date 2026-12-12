@@ -4,10 +4,9 @@ import PyPDF2
 from dotenv import load_dotenv
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import (
-    StrOutputParser,
-    CommaSeparatedListOutputParser,
     JsonOutputParser,
 )
+from langchain_community.document_loaders import PyPDFLoader
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
@@ -29,25 +28,17 @@ llm = ChatOpenAI(
 )
 
 
-def get_text_from_pdf(file_path):
-    # Open the PDF file
+def create_documents_from_pdf(file_path):
+    # Initialize the loader with your file path
+    loader = PyPDFLoader("cv.pdf")
 
-    # Initialize a variable to store text
-    text = ""
+    # Load the pages into Document objects
+    documents = loader.load()
 
-    with open(file_path, "rb") as file:
-        # Create a PDF reader object
-        pdf_reader = PyPDF2.PdfReader(file)
-
-        # Iterate through all the pages
-        for page in pdf_reader.pages:
-            # Extract text from each page
-            text += page.extract_text()
-
-    return text
+    return documents
 
 
-context = get_text_from_pdf("cv.pdf")
+documents = create_documents_from_pdf("cv.pdf")
 
 print("Analize your CV is in process...")
 
@@ -128,7 +119,7 @@ single JSON object.
 
     chain = prompt | llm | parser
 
-    response = chain.invoke({"input": context})
+    response = chain.invoke({"input": documents})
     return response
 
 

@@ -1,0 +1,470 @@
+<div class="content">
+<h1 class="title"><span>RAG-система в LangChain</span></h1>
+<p>
+    <b>RAG (Retrieval-Augmented Generation)</b> — це підхід, у якому мовна модель відповідає не лише на основі
+    того, що вона «запам'ятала» під час навчання, а й на основі ваших власних даних: статей, документації,
+    внутрішньої бази знань. Перед тим як передати питання моделі, система <b>знаходить</b> (retrieval)
+    найрелевантніші фрагменти тексту, <b>додає</b> (augmentation) їх у промпт, а модель <b>генерує</b>
+    (generation) відповідь, спираючись на цей контекст. Так модель може відповідати про те, чого не було в
+    її навчальних даних, і рідше вигадує факти.
+</p>
+<p>
+    У цій статті ми побудуємо RAG-систему за чотири кроки. Кожен крок розв'язує проблему попереднього: від
+    контексту, вставленого в промпт вручну, до векторної бази даних <b>FAISS</b> з пошуком за ембедингами.
+</p>
+<div>
+    <div class="img-wrapper" style="width: 70%;">
+        <img alt="Схема RAG-конвеєра" src="{{ image_list.0.img_file.url }}"/>
+    </div>
+</div>
+<h3 class="title"><span>1. Як працює RAG "під капотом"</span></h3>
+<p>
+    Будь-яка RAG-система складається з двох частин: <b>індексації</b> (дані готуються заздалегідь) та
+    <b>відповіді на запит</b> (для кожного питання користувача). Типовий конвеєр виглядає так:
+</p>
+<ul>
+    <li>
+        <b>Завантаження (Load)</b>: документи з файлів, баз даних або вебсторінок перетворюються на
+        об'єкти <b>Document</b>.
+    </li>
+    <li>
+        <b>Розбиття (Split)</b>: довгі документи ріжуться на невеликі фрагменти, які називають
+        <b>чанками</b> (chunks).
+    </li>
+    <li>
+        <b>Індексація (Embed &amp; Store)</b>: кожен чанк перетворюється на числовий вектор (ембединг) і
+        зберігається у векторній базі даних.
+    </li>
+    <li>
+        <b>Пошук (Retrieve)</b>: питання користувача теж перетворюється на вектор, і база повертає чанки,
+        найближчі до нього за змістом.
+    </li>
+    <li>
+        <b>Генерація (Generate)</b>: знайдені чанки підставляються в промпт, і LLM формує відповідь.
+    </li>
+</ul>
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead>
+            <th>Етап</th>
+            <th>Компонент LangChain</th>
+            <th>Де з'являється</th>
+        </thead>
+        <tbody>
+                <tr>
+                    <td><b>Документ</b></td>
+                    <td><b>Document</b>, <b>WebBaseLoader</b></td>
+                    <td>Крок 1, Крок 3</td>
+                </tr>
+                <tr>
+                    <td><b>Розбиття</b></td>
+                    <td><b>RecursiveCharacterTextSplitter</b></td>
+                    <td>Крок 3</td>
+                </tr>
+                <tr>
+                    <td><b>Ембединги та зберігання</b></td>
+                    <td><b>OpenAIEmbeddings</b>, <b>FAISS</b></td>
+                    <td>Крок 4</td>
+                </tr>
+                <tr>
+                    <td><b>Пошук</b></td>
+                    <td><b>vector_store.as_retriever()</b></td>
+                    <td>Крок 4</td>
+                </tr>
+                <tr>
+                    <td><b>Генерація</b></td>
+                    <td>
+                        <b>ChatPromptTemplate</b>, <b>ChatOpenAI</b>, <b>create_stuff_documents_chain</b>,
+                        <b>create_retrieval_chain</b>
+                    </td>
+                    <td>Усі кроки</td>
+                </tr>
+        </tbody>
+    </table>
+</div>
+<h3 class="title"><span>2. Підготовка середовища</span></h3>
+<p>
+    Встановіть залежності. Зверніть увагу на пакет <b>langchain-classic</b>: починаючи з LangChain 1.0,
+    готові ланцюжки <b>create_stuff_documents_chain</b> та <b>create_retrieval_chain</b> переїхали саме туди
+    (модуль <b>langchain_classic</b>).
+</p>
+<div class="code"><code>
+pip install langchain langchain-classic langchain-community langchain-openai \
+    langchain-text-splitters faiss-cpu beautifulsoup4 python-dotenv
+</code></div>
+<p>
+    Ключ OpenAI зберігаємо у файлі <b>.env</b> у корені проєкту, а не в коді:
+</p>
+<div class="code"><code>
+OPENAI_API_KEY=sk-...
+</code></div>
+<p>
+    Кожен приклад нижче починається з однакового блоку, який завантажує ключ і зупиняє програму, якщо ключа
+    немає:
+</p>
+<div class="code"><code>
+<span class="blue">import</span> os
+<span class="blue">from</span> dotenv <span class="blue">import</span> load_dotenv
+
+<span class="green"># Load environment variables from .env file</span>
+load_dotenv()
+
+api_key = os.getenv(<span class="red">"OPENAI_API_KEY"</span>)
+
+<span class="blue">if not</span> api_key:
+    <span class="blue">raise</span> ValueError(<span class="red">"API key not found. Make sure .env file is set correctly."</span>)
+</code></div>
+<h3 class="title"><span>3. Крок 1: найпростіший RAG — контекст вручну</span></h3>
+<p>
+    По суті, RAG — це просто текст, доданий у промпт перед питанням. Почнемо з найпростішого варіанту:
+    створимо один документ вручну, передамо його в змінну <b>{context}</b> промпту й зберемо ланцюжок
+    через оператор <b>|</b> (LCEL, LangChain Expression Language).
+</p>
+<div class="code"><code>
+<span class="blue">from</span> langchain_core.prompts <span class="blue">import</span> ChatPromptTemplate
+<span class="blue">from</span> langchain_core.documents <span class="blue">import</span> Document
+<span class="blue">from</span> langchain_core.output_parsers <span class="blue">import</span> StrOutputParser
+<span class="blue">from</span> langchain_openai <span class="blue">import</span> ChatOpenAI
+
+model = ChatOpenAI(api_key=api_key, model=<span class="red">"gpt-3.5-turbo"</span>, temperature=<span class="red">0</span>)
+
+document_a = Document(page_content=<span class="red">"""
+    Модуль threading у Python дозволяє запускати кілька потоків (менших одиниць процесу) паралельно. Це чудово підходить для завдань, пов’язаних із
+    вводом-виводом, таких як мережеві запити чи операції з файлами, але не ідеально підходить для завдань, пов’язаних із CPU (через Global Interpreter Lock (GIL)).
+    Threading - це модуль, який дозволяє створювати та керувати потоками у Python. Потоки - це легкі процеси, які можуть виконуватися паралельно в
+    межах одного процесу. Це корисно для виконання кількох завдань одночасно, таких як обробка запитів або виконання асинхронних операцій.
+    """</span>)
+
+prompt = ChatPromptTemplate.from_template(<span class="red">"""
+    Answer the user's question:
+    Context: {context}
+    Question: {question}
+    """</span>)
+
+<span class="green"># Create output parser</span>
+parser = StrOutputParser()
+
+chain = prompt | model | parser
+
+question = <span class="red">"Що таке Threading?"</span>
+response = chain.invoke({<span class="red">"question"</span>: question, <span class="red">"context"</span>: [document_a]})
+
+print(f<span class="red">"{response=}"</span>)
+</code></div>
+<ul>
+    <li>
+        <b>Document</b> — базова одиниця даних у LangChain. Він має два поля: <b>page_content</b> (сам текст)
+        та <b>metadata</b> (словник з довільною інформацією: джерело, номер сторінки, дата тощо).
+    </li>
+    <li>
+        <b>temperature=0</b> робить відповіді максимально детермінованими. Для RAG це важливо: нам потрібна
+        відповідь за контекстом, а не творчість моделі.
+    </li>
+    <li>
+        <b>prompt | model | parser</b>: промпт підставляє змінні, модель генерує повідомлення, а
+        <b>StrOutputParser</b> дістає з нього звичайний рядок.
+    </li>
+</ul>
+<h4 class="title"><span>Проблема: що насправді бачить модель</span></h4>
+<p>
+    Ми передали в <b>context</b> список об'єктів <b>Document</b>. Звичайний <b>ChatPromptTemplate</b> не
+    знає, що це документи, тож просто перетворює список на рядок через <b>str()</b>. У промпт потрапляє
+    Python-представлення об'єкта разом зі службовими полями:
+</p>
+<div class="code"><code>
+Context: [Document(metadata={}, page_content='\n    Модуль threading у Python дозволяє...')]
+Question: Що таке Threading?
+</code></div>
+<p>
+    Для одного документа модель усе одно впорається, але з десятком документів промпт заповниться шумом
+    (<b>metadata={}</b>, <b>Document(...)</b>, екрановані <b>\n</b>), за який ми ще й платимо токенами.
+    Потрібен спосіб акуратно перетворити список документів на текст.
+</p>
+<h3 class="title"><span>4. Крок 2: create_stuff_documents_chain</span></h3>
+<p>
+    Стратегія <b>«stuff»</b> (англ. «напхати») означає, що всі документи вставляються в один промпт. Функція
+    <b>create_stuff_documents_chain</b> бере список документів, форматує кожен із них (за замовчуванням
+    лише <b>page_content</b>), склеює їх через порожній рядок (<b>"\n\n"</b>) і підставляє результат у
+    змінну промпту. Порівняно з першим кроком змінюється лише створення ланцюжка:
+</p>
+<div class="code"><code>
+<span class="blue">from</span> langchain_classic.chains.combine_documents <span class="blue">import</span> create_stuff_documents_chain
+
+<span class="green"># chain = prompt | model | parser</span>
+chain = create_stuff_documents_chain(
+    llm=model,
+    prompt=prompt,
+    document_variable_name=<span class="red">"context"</span>,
+    output_parser=parser,
+)
+
+response = chain.invoke({<span class="red">"question"</span>: question, <span class="red">"context"</span>: [document_a]})
+</code></div>
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead>
+            <th>Параметр</th>
+            <th>Призначення</th>
+            <th>За замовчуванням</th>
+        </thead>
+        <tbody>
+                <tr>
+                    <td><b>llm</b></td>
+                    <td>Модель, яка генерує відповідь</td>
+                    <td>Обов'язковий</td>
+                </tr>
+                <tr>
+                    <td><b>prompt</b></td>
+                    <td>Шаблон, що містить змінну з назвою <b>document_variable_name</b></td>
+                    <td>Обов'язковий</td>
+                </tr>
+                <tr>
+                    <td><b>document_variable_name</b></td>
+                    <td>Змінна промпту, у яку підставляється текст документів</td>
+                    <td><b>"context"</b></td>
+                </tr>
+                <tr>
+                    <td><b>output_parser</b></td>
+                    <td>Парсер результату моделі</td>
+                    <td><b>StrOutputParser()</b></td>
+                </tr>
+        </tbody>
+    </table>
+</div>
+<p>
+    Тепер модель отримує чистий текст документа без службових полів. Але дані все ще захардкожені в коді, а
+    в реальних проєктах знання живуть у файлах, базах і на вебсторінках.
+</p>
+<h3 class="title"><span>5. Крок 3: завантаження з вебсторінки та розбиття на чанки</span></h3>
+<p>
+    LangChain має десятки <b>завантажувачів документів</b> (document loaders). <b>WebBaseLoader</b> завантажує
+    HTML-сторінку, витягує з неї текст за допомогою <b>BeautifulSoup</b> і повертає список <b>Document</b>, у
+    <b>metadata</b> якого записано <b>source</b> (URL), а також <b>title</b> і <b>description</b>, якщо вони є
+    на сторінці.
+</p>
+<p>
+    Ціла стаття — завеликий шматок для RAG, тож її треба розбити на чанки. Це потрібно з трьох причин:
+</p>
+<ul>
+    <li><b>Контекстне вікно</b>: великі документи можуть просто не вміститися в промпт.</li>
+    <li>
+        <b>Точність пошуку</b>: маленький чанк зазвичай присвячений одній думці, тому його легше знайти за
+        змістом.
+    </li>
+    <li><b>Вартість</b>: кожен токен у промпті коштує грошей.</li>
+</ul>
+<div class="code"><code>
+<span class="blue">from</span> langchain_text_splitters <span class="blue">import</span> RecursiveCharacterTextSplitter
+<span class="blue">from</span> langchain_community.document_loaders <span class="blue">import</span> WebBaseLoader
+
+
+<span class="blue">def</span> get_document_from_url(url: str):
+    loader = WebBaseLoader(url)
+    docs = loader.load()
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=<span class="red">1000</span>,
+        chunk_overlap=<span class="red">200</span>,
+    )
+    split_docs = text_splitter.split_documents(docs)
+    print(f<span class="red">"Number of split documents: {len(split_docs)}"</span>)
+    <span class="blue">return</span> split_docs
+
+
+document_a = get_document_from_url(
+    <span class="red">"https://byte93.pythonanywhere.com/articles/articles/threading"</span>
+)
+
+response = chain.invoke({<span class="red">"question"</span>: question, <span class="red">"context"</span>: document_a})
+</code></div>
+<ul>
+    <li>
+        <b>RecursiveCharacterTextSplitter</b> ріже текст за роздільниками по черзі:
+        <b>"\n\n"</b> (абзаци), потім <b>"\n"</b> (рядки), потім <b>" "</b> (слова) і лише в крайньому разі
+        посимвольно. Так пов'язаний за змістом текст максимально залишається в одному чанку.
+    </li>
+    <li>
+        <b>chunk_size=1000</b>: максимальна довжина чанка в символах.
+    </li>
+    <li>
+        <b>chunk_overlap=200</b>: сусідні чанки перекриваються до 200 символів, тому речення, розрізане на
+        межі, не загубиться повністю.
+    </li>
+    <li>
+        Зверніть увагу: у <b>context</b> тепер передається <b>document_a</b>, а не <b>[document_a]</b>, бо
+        <b>split_documents</b> уже повертає список документів.
+    </li>
+</ul>
+<h4 class="title"><span>Проблема: ми все ще передаємо все</span></h4>
+<p>
+    Ми розбили статтю на чанки, але передаємо в промпт <b>усі</b> з них. Для однієї статті це працює, але для
+    сотні статей промпт не вміститься в контекстне вікно, а кожне питання коштуватиме як уся база знань.
+    Нам потрібно відбирати лише ті чанки, які стосуються питання. Саме це і є «R» у слові RAG.
+</p>
+<h3 class="title"><span>6. Крок 4: векторна база даних та ембединги</span></h3>
+<p>
+    <b>Ембединг</b> — це вектор чисел, який описує зміст тексту. Тексти, близькі за змістом, мають близькі
+    вектори, навіть якщо в них різні слова. <b>OpenAIEmbeddings</b> надсилає текст в OpenAI Embeddings API
+    (за замовчуванням модель <b>text-embedding-ada-002</b>) і повертає такий вектор.
+</p>
+<p>
+    <b>FAISS</b> (Facebook AI Similarity Search) — бібліотека для швидкого пошуку найближчих векторів.
+    <b>FAISS.from_documents</b> обчислює ембединг кожного чанка й будує з них індекс у пам'яті.
+    <b>as_retriever()</b> перетворює цей індекс на <b>ретрівер</b>: об'єкт, який приймає рядок-запит і
+    повертає список найрелевантніших документів (за замовчуванням <b>k=4</b>).
+</p>
+<div class="code"><code>
+<span class="blue">from</span> langchain_community.vectorstores.faiss <span class="blue">import</span> FAISS
+<span class="blue">from</span> langchain_classic.chains <span class="blue">import</span> create_retrieval_chain
+<span class="blue">from</span> langchain_openai <span class="blue">import</span> ChatOpenAI, OpenAIEmbeddings
+
+
+<span class="blue">def</span> create_vector_database(documents):
+    embeddings = OpenAIEmbeddings(api_key=api_key)
+    vector_store = FAISS.from_documents(documents, embeddings)
+    <span class="blue">return</span> vector_store
+
+
+document_a = get_document_from_url(
+    <span class="red">"https://byte93.pythonanywhere.com/articles/articles/threading"</span>
+)
+vector_database = create_vector_database(document_a)
+
+
+<span class="blue">def</span> create_chain(vector_database):
+    model = ChatOpenAI(api_key=api_key, model=<span class="red">"gpt-3.5-turbo"</span>, temperature=<span class="red">0</span>)
+    <span class="green"># create_retrieval_chain feeds the question in under the key "input",</span>
+    <span class="green"># and fills "context" itself with whatever the retriever returns.</span>
+    prompt = ChatPromptTemplate.from_template(<span class="red">"""
+        Answer the user's question:
+        Context: {context}
+        Question: {input}
+        """</span>)
+
+    parser = StrOutputParser()
+    chain = create_stuff_documents_chain(
+        llm=model,
+        prompt=prompt,
+        document_variable_name=<span class="red">"context"</span>,
+        output_parser=parser,
+    )
+    retriever = vector_database.as_retriever()
+    retrieval_chain = create_retrieval_chain(
+        retriever=retriever,
+        combine_docs_chain=chain,
+    )
+    <span class="blue">return</span> retrieval_chain
+
+
+question = <span class="red">"Що таке Threading?"</span>
+chain = create_chain(vector_database)
+
+<span class="green"># Only the question goes in: the retriever picks the relevant chunks</span>
+response = chain.invoke({<span class="red">"input"</span>: question})
+
+<span class="green"># The result is a dict with "input", "context" (the retrieved chunks) and "answer".</span>
+print(f<span class="red">"Retrieved {len(response['context'])} chunk(s) from the vector database"</span>)
+print(f<span class="red">"answer={response['answer']}"</span>)
+</code></div>
+<h4 class="title"><span>Як дані проходять через create_retrieval_chain</span></h4>
+<p>
+    <b>create_retrieval_chain</b> поєднує ретрівер і ланцюжок зі стратегією «stuff». На вхід він очікує
+    словник із ключем <b>input</b>, тому в промпті змінна питання тепер називається <b>{input}</b>, а не
+    <b>{question}</b>:
+</p>
+<div class="code"><code>
+{"input": "Що таке Threading?"}
+        │
+        ▼
+retriever ──► 4 найближчі чанки ──► "context"
+        │
+        ▼
+create_stuff_documents_chain (prompt | model | parser) ──► "answer"
+        │
+        ▼
+{"input": "...", "context": [Document, ...], "answer": "..."}
+</code></div>
+<p>
+    У результаті ми отримуємо не рядок, а словник. Поле <b>context</b> показує, які саме чанки знайшов
+    ретрівер, тож можна перевірити, на чому модель побудувала відповідь, і показати користувачу джерела.
+</p>
+<h4 class="title"><span>Те саме на чистому LCEL</span></h4>
+<p>
+    У коді можна натрапити на закоментований варіант <b>retriever | chain</b>. Він не спрацює: ретрівер
+    повертає список документів, а <b>chain</b> очікує словник з ключами <b>input</b> і <b>context</b>.
+    Всередині <b>create_retrieval_chain</b> робить приблизно таке:
+</p>
+<div class="code"><code>
+<span class="blue">from</span> langchain_core.runnables <span class="blue">import</span> RunnablePassthrough
+
+retrieval_chain = RunnablePassthrough.assign(
+    context=(<span class="blue">lambda</span> x: x[<span class="red">"input"</span>]) | retriever,  <span class="green"># question -&gt; relevant chunks</span>
+).assign(answer=chain)                                <span class="green"># chunks + question -&gt; answer</span>
+</code></div>
+<h3 class="title"><span>7. Порівняння чотирьох кроків</span></h3>
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead>
+            <th>Крок</th>
+            <th>Що потрапляє в промпт</th>
+            <th>Обмеження</th>
+        </thead>
+        <tbody>
+                <tr>
+                    <td><b>1. prompt | model | parser</b></td>
+                    <td>Python-представлення списку <b>Document</b></td>
+                    <td>Службові поля в промпті, дані захардкожені</td>
+                </tr>
+                <tr>
+                    <td><b>2. create_stuff_documents_chain</b></td>
+                    <td>Чистий текст <b>page_content</b></td>
+                    <td>Дані все ще захардкожені</td>
+                </tr>
+                <tr>
+                    <td><b>3. WebBaseLoader + чанки</b></td>
+                    <td>Усі чанки документа</td>
+                    <td>Ліміт контекстного вікна і вартість кожного запиту</td>
+                </tr>
+                <tr>
+                    <td><b>4. FAISS + create_retrieval_chain</b></td>
+                    <td>Лише <b>k</b> найрелевантніших чанків</td>
+                    <td>Індекс живе в пам'яті й перебудовується при кожному запуску</td>
+                </tr>
+        </tbody>
+    </table>
+</div>
+<h3 class="title"><span>8. Поширені помилки та як їх уникнути</span></h3>
+<ul>
+    <li>
+        <b>Стара назва змінної в промпті</b>: <b>create_retrieval_chain</b> передає питання під ключем
+        <b>input</b>. Якщо в промпті залишилось <b>{question}</b>, ви отримаєте
+        <b>KeyError: Input to ChatPromptTemplate is missing variables {'question'}</b>. Перейменуйте змінну на
+        <b>{input}</b>.
+    </li>
+    <li>
+        <b>Передача документів у retrieval chain</b>: у фінальному варіанті викликайте
+        <b>chain.invoke({"input": question})</b>. Чанки підбирає ретрівер, тож якщо передати весь документ
+        вручну, втрачається сенс векторного пошуку.
+    </li>
+    <li>
+        <b>Повторна індексація при кожному запуску</b>: FAISS тримає індекс у пам'яті, тому при кожному
+        запуску скрипта всі чанки знову відправляються в Embeddings API, а це платно. Збережіть індекс на
+        диск через <b>vector_database.save_local("faiss_index")</b> і завантажуйте його через
+        <b>FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)</b>. Прапорець
+        потрібен, бо частина індексу зберігається через pickle, тому завантажуйте лише індекси, які
+        створили самі.
+    </li>
+    <li>
+        <b>Невдалий розмір чанків</b>: занадто великі чанки додають у промпт шум і погіршують точність пошуку,
+        занадто маленькі втрачають контекст, а <b>chunk_overlap=0</b> розриває думки на межах. Підбирайте
+        <b>chunk_size</b>, <b>chunk_overlap</b> і кількість результатів пошуку під свої дані, наприклад
+        <b>as_retriever(search_kwargs={"k": 2})</b>.
+    </li>
+    <li>
+        <b>Відсутні залежності</b>: <b>WebBaseLoader</b> потребує <b>beautifulsoup4</b>, а <b>FAISS</b> —
+        <b>faiss-cpu</b>. Без них ви отримаєте <b>ImportError</b> вже під час створення об'єкта.
+    </li>
+</ul>
+
+
+
+</div>
