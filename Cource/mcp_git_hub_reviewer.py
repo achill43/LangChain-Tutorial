@@ -22,7 +22,7 @@ if not github_token:
 
 async def main():
     # 1. Initialize the LLM
-    model = ChatOpenAI(api_key=api_key, model="gpt-4o", temperature=0.2)
+    model = ChatOpenAI(api_key=api_key, model="gpt-5.5", temperature=0.7)
 
     # 2. Connect to the GitHub MCP Server and load its tools
     # Using the standard official github MCP server package via npx
@@ -61,7 +61,7 @@ async def main():
     # 5. Execute the review instruction
     # Change owner, repo, and pull_number to target your specific repository
     user_request = (
-        "Please review pull request #5 in the repository 'achill43/STO_Project'. "
+        "Please review pull request #7 in the repository 'achill43/STO_Project'. "
         "Fetch the diff, identify any improvements, and post a review summary comment on it."
     )
 

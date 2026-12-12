@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="724" viewBox="0 0 1280 724">
+  <style>
+    text { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #1F2937; }
+    .mono { font-family: Menlo, Monaco, "Courier New", monospace; }
+    .title { font-size: 30px; font-weight: 700; }
+    .subtitle { font-size: 16px; fill: #64748B; }
+    .panel-label { font-size: 13px; font-weight: 700; letter-spacing: 1.2px; }
+    .panel-note { font-size: 13px; fill: #64748B; letter-spacing: 0; font-weight: 400; }
+    .step { font-size: 17px; font-weight: 700; }
+    .comp { font-size: 12.5px; }
+    .desc { font-size: 13.5px; fill: #4B5563; }
+    .badge { font-size: 14px; font-weight: 700; fill: #FFFFFF; }
+    .idx .comp { fill: #0F766E; }
+    .qry .comp { fill: #4338CA; }
+    .box { fill: #FFFFFF; stroke-width: 1.5; }
+    .idx .box { stroke: #5EAFA6; }
+    .qry .box { stroke: #8B93E6; }
+    .arrow { stroke: #64748B; stroke-width: 2; fill: none; }
+  </style>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <rect width="1280" height="724" fill="#FFFFFF"/>
+
+  <!-- Title -->
+  <text class="title" x="40" y="58">RAG-система в LangChain</text>
+  <text class="subtitle" x="40" y="88">Від вебсторінки до відповіді моделі: індексація та відповідь на запит</text>
+
+  <!-- ================= Panel 1: indexing ================= -->
+  <g class="idx">
+    <rect x="20" y="112" width="1240" height="198" rx="16" fill="#F0F8F7"/>
+    <text class="panel-label" x="40" y="142" fill="#0F766E" style="fill:#0F766E">ІНДЕКСАЦІЯ <tspan class="panel-note">· виконується один раз, заздалегідь</tspan></text>
+
+    <!-- 1. Load -->
+    <rect class="box" x="40" y="160" width="264" height="128" rx="12"/>
+    <circle cx="68" cy="190" r="14" fill="#0F766E"/>
+    <text class="badge" x="68" y="195" text-anchor="middle">1</text>
+    <text class="step" x="92" y="196">Завантаження</text>
+    <text class="comp mono" x="56" y="228">WebBaseLoader</text>
+    <text class="desc" x="56" y="254">HTML-сторінка → список</text>
+    <text class="desc" x="56" y="273">об’єктів Document</text>
+
+    <!-- 2. Split -->
+    <rect class="box" x="352" y="160" width="264" height="128" rx="12"/>
+    <circle cx="380" cy="190" r="14" fill="#0F766E"/>
+    <text class="badge" x="380" y="195" text-anchor="middle">2</text>
+    <text class="step" x="404" y="196">Розбиття на чанки</text>
+    <text class="comp mono" x="368" y="228">RecursiveCharacterTextSplitter</text>
+    <text class="desc" x="368" y="254">чанки до 1000 символів,</text>
+    <text class="desc" x="368" y="273">перекриття 200</text>
+
+    <!-- 3. Embed -->
+    <rect class="box" x="664" y="160" width="264" height="128" rx="12"/>
+    <circle cx="692" cy="190" r="14" fill="#0F766E"/>
+    <text class="badge" x="692" y="195" text-anchor="middle">3</text>
+    <text class="step" x="716" y="196">Ембединги</text>
+    <text class="comp mono" x="680" y="228">OpenAIEmbeddings</text>
+    <text class="desc" x="680" y="254">кожен чанк → вектор чисел,</text>
+    <text class="desc" x="680" y="273">що описує його зміст</text>
+
+    <!-- 4. Store -->
+    <rect class="box" x="976" y="160" width="264" height="128" rx="12"/>
+    <circle cx="1004" cy="190" r="14" fill="#0F766E"/>
+    <text class="badge" x="1004" y="195" text-anchor="middle">4</text>
+    <text class="step" x="1028" y="196">Векторна база</text>
+    <text class="comp mono" x="992" y="228">FAISS.from_documents()</text>
+    <text class="desc" x="992" y="254">індекс векторів у пам’яті</text>
+    <text class="desc" x="992" y="273">для швидкого пошуку</text>
+
+    <!-- arrows -->
+    <line class="arrow" x1="306" y1="224" x2="348" y2="224" marker-end="url(#head)"/>
+    <line class="arrow" x1="618" y1="224" x2="660" y2="224" marker-end="url(#head)"/>
+    <line class="arrow" x1="930" y1="224" x2="972" y2="224" marker-end="url(#head)"/>
+  </g>
+
+  <!-- ================= Panel 2: query ================= -->
+  <g class="qry">
+    <rect x="20" y="390" width="1240" height="314" rx="16" fill="#F3F4FD"/>
+    <text class="panel-label" x="40" y="420" style="fill:#4338CA">ВІДПОВІДЬ НА ЗАПИТ <tspan class="panel-note">· для кожного питання користувача</tspan></text>
+
+    <!-- create_retrieval_chain group -->
+    <rect x="336" y="436" width="920" height="180" rx="14" fill="none" stroke="#8B93E6" stroke-width="1.5" stroke-dasharray="6 5"/>
+    <text x="1240" y="459" text-anchor="end"><tspan class="mono" style="fill:#4338CA; font-size:13px">create_retrieval_chain</tspan><tspan class="panel-note"> · обгортає кроки 5–7</tspan></text>
+
+    <!-- Question -->
+    <rect class="box" x="40" y="472" width="264" height="128" rx="12"/>
+    <circle cx="68" cy="502" r="14" fill="#4338CA"/>
+    <text class="badge" x="68" y="507" text-anchor="middle">?</text>
+    <text class="step" x="92" y="508">Питання</text>
+    <text class="comp mono" x="56" y="540">{"input": question}</text>
+    <text class="desc" x="56" y="566">«Що таке Threading?»</text>
+
+    <!-- 5. Retrieve -->
+    <rect class="box" x="352" y="472" width="264" height="128" rx="12"/>
+    <circle cx="380" cy="502" r="14" fill="#4338CA"/>
+    <text class="badge" x="380" y="507" text-anchor="middle">5</text>
+    <text class="step" x="404" y="508">Пошук</text>
+    <text class="comp mono" x="368" y="540">vector_database.as_retriever()</text>
+    <text class="desc" x="368" y="566">питання → вектор,</text>
+    <text class="desc" x="368" y="585">k = 4 найближчі чанки</text>
+
+    <!-- 6. Prompt -->
+    <rect class="box" x="664" y="472" width="264" height="128" rx="12"/>
+    <circle cx="692" cy="502" r="14" fill="#4338CA"/>
+    <text class="badge" x="692" y="507" text-anchor="middle">6</text>
+    <text class="step" x="716" y="508">Промпт</text>
+    <text class="comp mono" x="680" y="540">create_stuff_documents_chain</text>
+    <text class="desc" x="680" y="566">чанки + питання</text>
+    <text class="desc" x="680" y="585">→ один промпт</text>
+
+    <!-- 7. Generate -->
+    <rect class="box" x="976" y="472" width="264" height="128" rx="12"/>
+    <circle cx="1004" cy="502" r="14" fill="#4338CA"/>
+    <text class="badge" x="1004" y="507" text-anchor="middle">7</text>
+    <text class="step" x="1028" y="508">Генерація</text>
+    <text class="comp mono" x="992" y="540">ChatOpenAI</text>
+    <text class="desc" x="992" y="566">LLM відповідає,</text>
+    <text class="desc" x="992" y="585">спираючись на контекст</text>
+
+    <!-- arrows -->
+    <line class="arrow" x1="306" y1="536" x2="348" y2="536" marker-end="url(#head)"/>
+    <line class="arrow" x1="618" y1="536" x2="660" y2="536" marker-end="url(#head)"/>
+    <line class="arrow" x1="930" y1="536" x2="972" y2="536" marker-end="url(#head)"/>
+
+    <!-- result -->
+    <line class="arrow" x1="1108" y1="602" x2="1108" y2="636" marker-end="url(#head)"/>
+    <rect x="780" y="640" width="460" height="44" rx="10" fill="#FFFFFF" stroke="#8B93E6" stroke-width="1.5"/>
+    <text x="798" y="667" style="font-size:14px; font-weight:700">Результат:</text>
+    <text class="comp mono" x="886" y="667" style="font-size:12.5px">{"input", "context": [4 чанки], "answer"}</text>
+  </g>
+
+  <!-- ================= Connector: vector DB -> retriever ================= -->
+  <path class="arrow" d="M1108,290 V350 H484 V468" marker-end="url(#head)"/>
+  <rect x="660" y="338" width="272" height="24" rx="12" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="796" y="355" text-anchor="middle" style="font-size:13px; fill:#475569">пошук за схожістю векторів</text>
+</svg>

@@ -1,0 +1,491 @@
+<div class="content">
+<h1 class="title"><span>Історія чату в LangChain: RAG, який пам'ятає розмову</span></h1>
+<p>
+    Мовна модель не має пам'яті. Кожен виклик <b>chain.invoke()</b> для неї — нова розмова з чистого аркуша:
+    вона бачить лише те, що потрапило в промпт саме цього запиту. Якщо користувач спитав «Що таке threading?»,
+    а потім «Наведи приклад його використання», модель не знає, приклад <b>чого</b> від неї хочуть. Щоб
+    чат-бот поводився як співрозмовник, а не як рядок пошуку, ми самі маємо зберігати <b>історію чату</b>
+    (chat history) і передавати її в модель разом із кожним новим питанням.
+</p>
+<p>
+    У статті <a href="https://byte93.pythonanywhere.com/en/articles/articles/rag-sistema-v-langchain">RAG-система
+    в LangChain</a> ми навчили модель відповідати на питання за власними документами. Тепер додамо до цієї
+    системи пам'ять. Виявиться, що в RAG історію потрібно передати у <b>два</b> місця: у модель, яка відповідає,
+    і в ретрівер, який шукає документи.
+</p>
+<h3 class="title"><span>1. Чому RAG «забуває» розмову</span></h3>
+<p>
+    Уявімо діалог із RAG-системою з попередньої статті:
+</p>
+<div class="code"><code>
+You: Що таке threading?
+AI agent: Threading — це модуль Python, який дозволяє запускати кілька потоків...
+You: Наведи приклад його використання
+AI agent: ???
+</code></div>
+<p>
+    На другому питанні ламаються одразу дві речі:
+</p>
+<ul>
+    <li>
+        <b>Модель не бачить попередніх реплік.</b> У промпт потрапляє лише «Наведи приклад його використання»,
+        тож слово «його» ні на що не вказує.
+    </li>
+    <li>
+        <b>Ретрівер шукає не те.</b> Векторний пошук отримує той самий рядок «Наведи приклад його
+        використання». У ньому немає слова threading, тому FAISS поверне чанки, схожі на фразу «наведи
+        приклад», а не ті, що потрібні.
+    </li>
+</ul>
+<p>
+    Друга проблема менш помітна, але не менш важлива: навіть якщо модель побачить історію, вона
+    відповідатиме за неправильними чанками. Тому рішення складається з кількох частин:
+</p>
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead>
+            <th>Проблема</th>
+            <th>Рішення</th>
+            <th>Компонент LangChain</th>
+        </thead>
+        <tbody>
+                <tr>
+                    <td><b>Модель не бачить попередніх реплік</b></td>
+                    <td>Підставити історію в промпт відповіді</td>
+                    <td><b>MessagesPlaceholder</b></td>
+                </tr>
+                <tr>
+                    <td><b>Ретрівер шукає за неповним питанням</b></td>
+                    <td>Перед пошуком переформулювати питання з урахуванням історії</td>
+                    <td><b>create_history_aware_retriever</b></td>
+                </tr>
+                <tr>
+                    <td><b>Історію треба десь зберігати між запитами</b></td>
+                    <td>Список повідомлень, який поповнюється після кожної відповіді</td>
+                    <td><b>HumanMessage</b>, <b>AIMessage</b></td>
+                </tr>
+        </tbody>
+    </table>
+</div>
+<h3 class="title"><span>2. З чого починаємо</span></h3>
+<p>
+    Ця стаття продовжує
+    <a href="https://byte93.pythonanywhere.com/en/articles/articles/rag-sistema-v-langchain">RAG-систему в
+    LangChain</a>. Там описано встановлення залежностей, налаштування ключа OpenAI, функції
+    <b>get_document_from_url</b> і <b>create_vector_database</b>, а також ланцюжки
+    <b>create_stuff_documents_chain</b> і <b>create_retrieval_chain</b>. Усе це ми використовуємо без змін,
+    тож якщо ви ще не будували RAG-систему, почніть із тієї статті.
+</p>
+<p>
+    До імпортів із RAG-системи додаються лише ті, що потрібні для історії чату:
+</p>
+<div class="code"><code>
+<span class="blue">from</span> langchain_classic.chains.history_aware_retriever <span class="blue">import</span> (
+    create_history_aware_retriever,
+)
+<span class="blue">from</span> langchain_core.messages <span class="blue">import</span> AIMessage, HumanMessage
+<span class="blue">from</span> langchain_core.prompts <span class="blue">import</span> ChatPromptTemplate, MessagesPlaceholder
+</code></div>
+<h3 class="title"><span>3. Як LangChain представляє історію чату</span></h3>
+<p>
+    Історія чату в LangChain — це звичайний Python-список <b>повідомлень</b>. Кожне повідомлення має роль, яка
+    каже моделі, хто його автор:
+</p>
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead>
+            <th>Клас</th>
+            <th>Роль у промпті</th>
+            <th>Що містить</th>
+        </thead>
+        <tbody>
+                <tr>
+                    <td><b>SystemMessage</b></td>
+                    <td><b>"system"</b></td>
+                    <td>Інструкції для моделі: роль, правила, контекст</td>
+                </tr>
+                <tr>
+                    <td><b>HumanMessage</b></td>
+                    <td><b>"human"</b></td>
+                    <td>Репліку користувача</td>
+                </tr>
+                <tr>
+                    <td><b>AIMessage</b></td>
+                    <td><b>"ai"</b></td>
+                    <td>Відповідь моделі</td>
+                </tr>
+        </tbody>
+    </table>
+</div>
+<div class="code"><code>
+<span class="blue">from</span> langchain_core.messages <span class="blue">import</span> AIMessage, HumanMessage
+
+chat_history = [
+    HumanMessage(content=<span class="red">"Що таке threading?"</span>),
+    AIMessage(content=<span class="red">"Threading — це модуль Python, який дозволяє запускати кілька потоків..."</span>),
+]
+</code></div>
+<p>
+    Чат-моделі на кшталт <b>ChatOpenAI</b> приймають саме список повідомлень з ролями. Тому історія не
+    склеюється в один великий рядок, а передається як окремі повідомлення, і модель чітко розрізняє, що
+    казав користувач, а що вона відповіла сама.
+</p>
+<h3 class="title"><span>4. Крок 1: MessagesPlaceholder у промпті відповіді</span></h3>
+<p>
+    У попередній статті промпт створювався через <b>ChatPromptTemplate.from_template</b> з одного рядка.
+    Тепер нам потрібно кілька повідомлень різних ролей, тому використовуємо
+    <b>ChatPromptTemplate.from_messages</b>, а між системним повідомленням і питанням ставимо
+    <b>MessagesPlaceholder</b>:
+</p>
+<div class="code"><code>
+model = ChatOpenAI(api_key=api_key, model=<span class="red">"gpt-5.5"</span>, temperature=<span class="red">0</span>)
+
+prompt = ChatPromptTemplate.from_messages([
+    (<span class="red">"system"</span>, <span class="red">"Answer the user's question based on the context: {context}"</span>),
+    MessagesPlaceholder(variable_name=<span class="red">"chat_history"</span>),
+    (<span class="red">"human"</span>, <span class="red">"{input}"</span>),
+])
+
+<span class="green"># Create output parser</span>
+parser = StrOutputParser()
+chain = create_stuff_documents_chain(
+    llm=model,
+    prompt=prompt,
+    document_variable_name=<span class="red">"context"</span>,
+    output_parser=parser,
+)
+</code></div>
+<ul>
+    <li>
+        <b>("system", "... {context}")</b> — системне повідомлення. Змінну <b>{context}</b>, як і раніше,
+        заповнює <b>create_stuff_documents_chain</b> текстом знайдених чанків.
+    </li>
+    <li>
+        <b>MessagesPlaceholder(variable_name="chat_history")</b> — не повідомлення, а «слот». Під час виклику
+        він замінюється всіма повідомленнями зі списку, переданого під ключем <b>chat_history</b>: нулем, якщо
+        список порожній, або десятьма, якщо їх там десять.
+    </li>
+    <li>
+        <b>("human", "{input}")</b> — поточне питання. Воно завжди стоїть останнім, тож модель розуміє, на що
+        саме треба відповісти зараз.
+    </li>
+</ul>
+<p>
+    Сам ланцюжок <b>create_stuff_documents_chain</b> не змінився, змінився лише промпт. Ось що тепер бачить
+    модель на другому питанні:
+</p>
+<div class="code"><code>
+System: Answer the user's question based on the context: &lt;текст знайдених чанків&gt;
+Human: Що таке threading?
+AI: Threading — це модуль Python, який дозволяє запускати кілька потоків...
+Human: Наведи приклад його використання
+</code></div>
+<p>
+    Тепер «його» має значення: модель бачить попередній обмін репліками і розуміє, що йдеться про threading.
+</p>
+<h4 class="title"><span>Проблема: правильна історія, неправильні документи</span></h4>
+<p>
+    Модель бачить історію, але <b>{context}</b> усе ще заповнює звичайний ретрівер, який шукав за рядком
+    «Наведи приклад його використання». Відповідь не може бути кращою за знайдені чанки: якщо в них немає
+    прикладів коду з threading, модель або відповість загальними словами, або почне вигадувати. Отже,
+    історію треба врахувати ще й під час пошуку.
+</p>
+<h3 class="title"><span>5. Крок 2: create_history_aware_retriever</span></h3>
+<p>
+    Ідея проста: перед пошуком попросимо LLM переписати останнє питання на самодостатній пошуковий запит з
+    урахуванням історії. Наприклад, з «Наведи приклад його використання» модель зробить щось на кшталт
+    «приклад використання модуля threading у Python». За таким запитом FAISS знайде потрібні чанки.
+</p>
+<div class="code"><code>
+retriever = vector_database.as_retriever(search_kwargs={<span class="red">"k"</span>: <span class="red">3</span>})
+
+retriever_prompt = ChatPromptTemplate.from_messages([
+    MessagesPlaceholder(variable_name=<span class="red">"chat_history"</span>),
+    (<span class="red">"human"</span>, <span class="red">"{input}"</span>),
+    (<span class="red">"human"</span>, <span class="red">"Given the above conversation, generate a search query to look up in order to get information relevant to the conversation."</span>),
+])
+
+history_aware_retriever = create_history_aware_retriever(
+    llm=model, retriever=retriever, prompt=retriever_prompt
+)
+</code></div>
+<ul>
+    <li>
+        <b>search_kwargs={"k": 3}</b>: ретрівер повертає 3 найближчі чанки замість стандартних 4.
+    </li>
+    <li>
+        У <b>retriever_prompt</b> немає <b>{context}</b>: на цьому етапі документи ще не знайдені, ми лише
+        формуємо запит для пошуку.
+    </li>
+    <li>
+        Інструкція стоїть <b>після</b> питання окремим повідомленням. Так модель сприймає останнє питання як
+        частину розмови, а останнє повідомлення як завдання: «згенеруй пошуковий запит», а не «дай відповідь».
+    </li>
+</ul>
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead>
+            <th>Параметр</th>
+            <th>Призначення</th>
+            <th>Примітка</th>
+        </thead>
+        <tbody>
+                <tr>
+                    <td><b>llm</b></td>
+                    <td>Модель, яка переформульовує питання в пошуковий запит</td>
+                    <td>Може бути дешевшою за модель, яка відповідає</td>
+                </tr>
+                <tr>
+                    <td><b>retriever</b></td>
+                    <td>Звичайний ретрівер, який виконає пошук за згенерованим запитом</td>
+                    <td>Наприклад, <b>vector_database.as_retriever()</b></td>
+                </tr>
+                <tr>
+                    <td><b>prompt</b></td>
+                    <td>Шаблон для переформулювання питання</td>
+                    <td>Обов'язково містить змінну <b>{input}</b>, інакше <b>ValueError</b> ще під час створення</td>
+                </tr>
+        </tbody>
+    </table>
+</div>
+<h4 class="title"><span>Що всередині create_history_aware_retriever</span></h4>
+<p>
+    Функція повертає <b>RunnableBranch</b>: розгалуження, яке обирає шлях залежно від того, чи є історія.
+    Спрощено це виглядає так:
+</p>
+<div class="code"><code>
+<span class="blue">from</span> langchain_core.runnables <span class="blue">import</span> RunnableBranch
+
+retrieve_documents = RunnableBranch(
+    (
+        <span class="blue">lambda</span> x: <span class="blue">not</span> x.get(<span class="red">"chat_history"</span>, <span class="blue">False</span>),  <span class="green"># history is empty</span>
+        (<span class="blue">lambda</span> x: x[<span class="red">"input"</span>]) | retriever,             <span class="green"># search by the question as is</span>
+    ),
+    prompt | llm | StrOutputParser() | retriever,       <span class="green"># otherwise: rewrite, then search</span>
+)
+</code></div>
+<ul>
+    <li>
+        <b>Перше питання</b>: історія порожня, тож питання одразу йде в ретрівер без зайвого виклику LLM.
+    </li>
+    <li>
+        <b>Наступні питання</b>: модель генерує пошуковий запит, <b>StrOutputParser</b> перетворює її відповідь
+        на рядок, і цей рядок отримує ретрівер. Тобто на кожне питання тепер припадає <b>два</b> виклики LLM:
+        один для запиту, другий для відповіді.
+    </li>
+    <li>
+        На виході, як і у звичайного ретрівера, список <b>Document</b>. Тому history-aware ретрівер можна
+        поставити туди, де раніше був звичайний.
+    </li>
+</ul>
+<h3 class="title"><span>6. Крок 3: збираємо ланцюжок</span></h3>
+<p>
+    Об'єднуємо обидва кроки у функції <b>create_chain</b>. Порівняно з попередньою статтею змінюються промпт
+    відповіді й ретрівер, який отримує <b>create_retrieval_chain</b>:
+</p>
+<div class="code"><code>
+<span class="blue">def</span> create_chain(vector_database):
+    model = ChatOpenAI(api_key=api_key, model=<span class="red">"gpt-5.5"</span>, temperature=<span class="red">0</span>)
+    <span class="green"># create_retrieval_chain feeds the question in under the key "input",</span>
+    <span class="green"># and fills "context" itself with whatever the retriever returns.</span>
+    prompt = ChatPromptTemplate.from_messages([
+        (<span class="red">"system"</span>, <span class="red">"Answer the user's question based on the context: {context}"</span>),
+        MessagesPlaceholder(variable_name=<span class="red">"chat_history"</span>),
+        (<span class="red">"human"</span>, <span class="red">"{input}"</span>),
+    ])
+
+    <span class="green"># Create output parser</span>
+    parser = StrOutputParser()
+    chain = create_stuff_documents_chain(
+        llm=model,
+        prompt=prompt,
+        document_variable_name=<span class="red">"context"</span>,
+        output_parser=parser,
+    )
+
+    retriever = vector_database.as_retriever(search_kwargs={<span class="red">"k"</span>: <span class="red">3</span>})
+
+    retriever_prompt = ChatPromptTemplate.from_messages([
+        MessagesPlaceholder(variable_name=<span class="red">"chat_history"</span>),
+        (<span class="red">"human"</span>, <span class="red">"{input}"</span>),
+        (<span class="red">"human"</span>, <span class="red">"Given the above conversation, generate a search query to look up in order to get information relevant to the conversation."</span>),
+    ])
+
+    history_aware_retriever = create_history_aware_retriever(
+        llm=model, retriever=retriever, prompt=retriever_prompt
+    )
+
+    retrieval_chain = create_retrieval_chain(
+        retriever=history_aware_retriever,
+        combine_docs_chain=chain,
+    )
+    <span class="blue">return</span> retrieval_chain
+</code></div>
+<h4 class="title"><span>Як історія проходить через create_retrieval_chain</span></h4>
+<p>
+    Є нюанс, через який усе це працює без додаткового коду. Якщо <b>create_retrieval_chain</b> отримує
+    звичайний ретрівер (<b>BaseRetriever</b>), він передає йому лише рядок <b>input</b>. Але history-aware
+    ретрівер — це <b>RunnableBranch</b>, а не <b>BaseRetriever</b>, тому він отримує <b>весь</b> вхідний
+    словник разом із <b>chat_history</b>. Далі <b>RunnablePassthrough.assign</b> зберігає всі ключі словника,
+    тож <b>chat_history</b> доходить і до промпту відповіді:
+</p>
+<div class="code"><code>
+{"input": "Наведи приклад його використання", "chat_history": [...]}
+        │
+        ▼
+history-aware retriever
+   ├── історія порожня ──► пошук за "input" як є
+   └── інакше ──► LLM: "приклад використання threading у Python" ──► пошук
+        │
+        ▼
+3 найближчі чанки ──► "context"
+        │
+        ▼
+create_stuff_documents_chain (system + chat_history + input) ──► "answer"
+        │
+        ▼
+{"input": "...", "chat_history": [...], "context": [Document, ...], "answer": "..."}
+</code></div>
+<h3 class="title"><span>7. Крок 4: цикл чату та збереження історії</span></h3>
+<p>
+    Залишилось зробити сам чат: читати питання з консолі, викликати ланцюжок і після кожної відповіді
+    дописувати обидві репліки в історію.
+</p>
+<div class="code"><code>
+<span class="blue">def</span> process_chat(chain, question, chat_history):
+    <span class="green"># Only the question and the history go in: the retriever picks the relevant chunks itself</span>
+    response = chain.invoke({<span class="red">"input"</span>: question, <span class="red">"chat_history"</span>: chat_history})
+
+    <span class="green"># The result is a dict with "input", "chat_history", "context" (the retrieved chunks) and "answer".</span>
+    <span class="blue">return</span> response[<span class="red">"answer"</span>]
+
+
+<span class="blue">if</span> __name__ == <span class="red">"__main__"</span>:
+    <span class="green"># get_document_from_url and create_vector_database come from the RAG article unchanged</span>
+    document_a = get_document_from_url(
+        <span class="red">"https://byte93.pythonanywhere.com/articles/articles/threading"</span>
+    )
+    vector_database = create_vector_database(document_a)
+    chain = create_chain(vector_database)
+
+    chat_history = []
+
+    <span class="blue">while True</span>:
+        user_input = input(<span class="red">"You: \n "</span>)
+        <span class="blue">if</span> user_input == <span class="red">"/exit"</span>:
+            <span class="blue">break</span>
+        result = process_chat(chain, user_input, chat_history)
+        chat_history.append(HumanMessage(content=user_input))
+        chat_history.append(AIMessage(content=result))
+        print(f<span class="red">"AI agent: \n {result}"</span>)
+</code></div>
+<ul>
+    <li>
+        <b>chat_history = []</b> створюється один раз перед циклом і живе, доки працює програма. На першому
+        питанні передається порожній список, і history-aware ретрівер шукає за питанням як є.
+    </li>
+    <li>
+        <b>Порядок має значення</b>: спершу <b>invoke</b>, потім <b>append</b>. Якщо дописати
+        <b>HumanMessage</b> до виклику, поточне питання потрапить у промпт двічі: усередині
+        <b>chat_history</b> і в <b>{input}</b>.
+    </li>
+    <li>
+        <b>Зберігаємо обидві репліки</b>. Без <b>AIMessage</b> модель бачитиме лише питання без власних
+        відповідей і не зможе посилатися на те, що вже казала.
+    </li>
+    <li>
+        Команда <b>/exit</b> завершує цикл.
+    </li>
+</ul>
+<p>
+    Після двох питань історія виглядає так:
+</p>
+<div class="code"><code>
+[
+    HumanMessage(content=<span class="red">"Що таке threading?"</span>),
+    AIMessage(content=<span class="red">"Threading — це модуль Python, який дозволяє..."</span>),
+    HumanMessage(content=<span class="red">"Наведи приклад його використання"</span>),
+    AIMessage(content=<span class="red">"Ось простий приклад із threading.Thread..."</span>),
+]
+</code></div>
+<p>
+    Щоб переконатися, що переформулювання працює, тимчасово виведіть <b>response["context"]</b> у
+    <b>process_chat</b>. Якщо на уточнювальне питання ретрівер повертає чанки про threading, history-aware
+    пошук робить свою роботу.
+</p>
+<h3 class="title"><span>8. Порівняння підходів</span></h3>
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead>
+            <th>Варіант</th>
+            <th>Модель бачить історію</th>
+            <th>Пошук враховує історію</th>
+            <th>Викликів LLM на питання</th>
+        </thead>
+        <tbody>
+                <tr>
+                    <td>
+                        <b>RAG без історії</b>
+                        (<a href="https://byte93.pythonanywhere.com/en/articles/articles/rag-sistema-v-langchain">попередня стаття</a>)
+                    </td>
+                    <td>Ні</td>
+                    <td>Ні</td>
+                    <td>1</td>
+                </tr>
+                <tr>
+                    <td><b>Лише MessagesPlaceholder</b></td>
+                    <td>Так</td>
+                    <td>Ні</td>
+                    <td>1</td>
+                </tr>
+                <tr>
+                    <td><b>MessagesPlaceholder + create_history_aware_retriever</b></td>
+                    <td>Так</td>
+                    <td>Так</td>
+                    <td>1 на першому питанні, далі 2</td>
+                </tr>
+        </tbody>
+    </table>
+</div>
+<h3 class="title"><span>9. Поширені помилки та як їх уникнути</span></h3>
+<ul>
+    <li>
+        <b>Не передали chat_history</b>: <b>MessagesPlaceholder</b> за замовчуванням обов'язковий. Виклик
+        <b>chain.invoke({"input": question})</b> закінчиться помилкою
+        <b>KeyError: Input to ChatPromptTemplate is missing variables {'chat_history'}</b>. Передавайте
+        порожній список на першому питанні або створіть слот як
+        <b>MessagesPlaceholder(variable_name="chat_history", optional=True)</b>.
+    </li>
+    <li>
+        <b>Різні назви змінної</b>: <b>variable_name</b> в обох промптах і ключ у <b>invoke</b> мають
+        збігатися. Якщо в одному промпті <b>chat_history</b>, а в іншому <b>history</b>, ланцюжок упаде з
+        тим самим <b>KeyError</b>.
+    </li>
+    <li>
+        <b>Історія як рядок</b>: <b>MessagesPlaceholder</b> чекає список повідомлень. Якщо передати рядок, ви
+        отримаєте <b>ValueError: variable chat_history should be a list of base messages</b>.
+    </li>
+    <li>
+        <b>Історія росте без обмежень</b>: кожне повідомлення історії відправляється в модель на кожному
+        питанні, причому двічі (для переформулювання й для відповіді). Довгий діалог з часом не вміститься в
+        контекстне вікно, а кожен запит дорожчатиме. Обмежте історію останніми повідомленнями:
+        <b>MessagesPlaceholder(variable_name="chat_history", n_messages=10)</b> або
+        <b>chat_history = chat_history[-10:]</b>. Парне число зберігає пари «питання–відповідь». Для обрізання
+        за кількістю токенів є <b>trim_messages</b> з <b>langchain_core.messages</b>.
+    </li>
+    <li>
+        <b>Історія живе лише в пам'яті</b>: після перезапуску скрипта розмова зникає, а один список на всю
+        програму не підходить для кількох користувачів. У реальному застосунку зберігайте історію в базі даних
+        окремо для кожної сесії, наприклад через <b>SQLChatMessageHistory</b> з
+        <b>langchain_community.chat_message_histories</b>.
+    </li>
+    <li>
+        <b>Модель відповідає замість того, щоб генерувати запит</b>: якщо інструкція в <b>retriever_prompt</b>
+        розмита, модель може видати повну відповідь, і ретрівер шукатиме за довгим текстом. Формулюйте
+        інструкцію чітко й додайте, що потрібно повернути лише пошуковий запит без пояснень.
+    </li>
+</ul>
+
+
+
+</div>
