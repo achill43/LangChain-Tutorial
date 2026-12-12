@@ -4,20 +4,9 @@ from enum import Enum
 
 from dotenv import load_dotenv
 from langchain_classic.agents import AgentExecutor, create_openai_functions_agent
-from langchain_classic.chains import create_retrieval_chain, history_aware_retriever
-from langchain_classic.chains.combine_documents import create_stuff_documents_chain
-from langchain_classic.chains.history_aware_retriever import (
-    create_history_aware_retriever,
-)
-from langchain_community.document_loaders import WebBaseLoader
 from langchain_community.tools.tavily_search import TavilySearchResults
-from langchain_community.vectorstores.faiss import FAISS
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.tools import tool
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 # Load environment variables from .env file
 load_dotenv()
@@ -34,32 +23,6 @@ class OperationEnum(Enum):
     MINUS = "-"
     MULTIPLICATION = "*"
     DIVISION = "/"
-
-
-@tool
-def calculation(
-    first_operator: float, second_operator: float, operation: OperationEnum
-) -> float:
-    """
-        Perform simple mathematical operations (+, -, *, /) on two numbers.
-
-    Args:
-        first_operator (float): First operator for the operation
-        second_operator (float): Second operator for the operation
-        operation (OperationEnum): The mathematical operation to perform
-
-    Returns:
-        float: The result of the mathematical operation
-    """
-    print("Making a calculation...")
-    if operation == OperationEnum.PLUSS:
-        return first_operator + second_operator
-    elif operation == OperationEnum.MINUS:
-        return first_operator - second_operator
-    elif operation == OperationEnum.MULTIPLICATION:
-        return first_operator * second_operator
-    else:
-        return first_operator / second_operator
 
 
 def process_chat(agent_executor, input, chat_history):
@@ -84,7 +47,7 @@ if __name__ == "__main__":
 
     search_on_internet = TavilySearchResults(tavily_api_key=TAVILY_API_KEY)
 
-    agent_tools = [search_on_internet, calculation]
+    agent_tools = [search_on_internet]
 
     agent = create_openai_functions_agent(
         llm=model, prompt=agent_prompt, tools=agent_tools

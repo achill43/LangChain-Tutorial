@@ -1,372 +1,184 @@
 <div class="content">
-<h1 class="title"><span>Історія чату в LangChain: RAG, який пам'ятає розмову</span></h1>
+<h1 class="title"><span>Агенти в LangChain: LLM, яка сама обирає інструменти</span></h1>
 <p>
-    Мовна модель не має пам'яті. Кожен виклик <b>chain.invoke()</b> для неї — нова розмова з чистого аркуша:
-    вона бачить лише те, що потрапило в промпт саме цього запиту. Якщо користувач спитав «Що таке threading?»,
-    а потім «Наведи приклад його використання», модель не знає, приклад <b>чого</b> від неї хочуть. Щоб
-    чат-бот поводився як співрозмовник, а не як рядок пошуку, ми самі маємо зберігати <b>історію чату</b>
-    (chat history) і передавати її в модель разом із кожним новим питанням.
+    <b>Агент</b> — це програма, у якій мовна модель не просто відповідає на питання, а <b>сама вирішує</b>,
+    які дії виконати, щоб на нього відповісти. У звичайному ланцюжку (chain) послідовність кроків задає
+    розробник: промпт → модель → парсер. В агенті розробник дає моделі набір <b>інструментів</b> (tools):
+    пошук в інтернеті, калькулятор, запит до бази даних. На кожному кроці модель обирає, чи викликати
+    інструмент і з якими аргументами, чи вже можна відповідати.
 </p>
 <p>
-    У статті <a href="https://byte93.pythonanywhere.com/en/articles/articles/rag-sistema-v-langchain">RAG-система
-    в LangChain</a> ми навчили модель відповідати на питання за власними документами. Тепер додамо до цієї
-    системи пам'ять. Виявиться, що в RAG історію потрібно передати у <b>два</b> місця: у модель, яка відповідає,
-    і в ретрівер, який шукає документи.
+    У цій статті ми побудуємо агента-ментора на ім'я <b>Max</b> за два кроки. Спочатку дамо йому пошук в
+    інтернеті через <b>Tavily</b> і зберемо агента функцією <b>create_openai_functions_agent</b>. Потім
+    напишемо власний інструмент-калькулятор через декоратор <b>@tool</b> і перейдемо на універсальну
+    функцію <b>create_tool_calling_agent</b>.
 </p>
-<h3 class="title"><span>1. Чому RAG «забуває» розмову</span></h3>
+<div>
+    <div class="img-wrapper" style="width: 70%;">
+        <img alt="Схема роботи агента LangChain" src="{{ image_list.0.img_file.url }}"/>
+    </div>
+</div>
+<h3 class="title"><span>1. Як працює агент "під капотом"</span></h3>
 <p>
-    Уявімо діалог із RAG-системою з попередньої статті:
-</p>
-<div class="code"><code>
-You: Що таке threading?
-AI agent: Threading — це модуль Python, який дозволяє запускати кілька потоків...
-You: Наведи приклад його використання
-AI agent: ???
-</code></div>
-<p>
-    На другому питанні ламаються одразу дві речі:
+    Головна ідея агента — цикл «подумай → дій → подивись на результат». У LangChain цей цикл розділений між
+    двома об'єктами:
 </p>
 <ul>
     <li>
-        <b>Модель не бачить попередніх реплік.</b> У промпт потрапляє лише «Наведи приклад його використання»,
-        тож слово «його» ні на що не вказує.
+        <b>Агент</b> (agent) — ланцюжок <b>prompt | model | output parser</b>. Сам він нічого не виконує, а
+        лише <b>вирішує</b>, що робити далі, і повертає або <b>AgentAction</b> («виклич інструмент X з
+        аргументами Y»), або <b>AgentFinish</b> («ось фінальна відповідь»).
     </li>
     <li>
-        <b>Ретрівер шукає не те.</b> Векторний пошук отримує той самий рядок «Наведи приклад його
-        використання». У ньому немає слова threading, тому FAISS поверне чанки, схожі на фразу «наведи
-        приклад», а не ті, що потрібні.
+        <b>Виконавець</b> (<b>AgentExecutor</b>) — цикл навколо агента. Він запускає інструменти, які обрав
+        агент, складає їхні результати в <b>agent_scratchpad</b> і знову звертається до агента, доки той не
+        поверне фінальну відповідь.
     </li>
 </ul>
-<p>
-    Друга проблема менш помітна, але не менш важлива: навіть якщо модель побачить історію, вона
-    відповідатиме за неправильними чанками. Тому рішення складається з кількох частин:
-</p>
+<div class="code"><code>
+{"input": "...", "chat_history": [...]}
+        │
+        ▼
+┌─► Агент: prompt | llm_with_tools | output parser
+│       │
+│       ├── AgentFinish ──► {"output": "фінальна відповідь"}
+│       │
+│       ▼  AgentAction (tool, tool_input)
+│   AgentExecutor запускає інструмент
+│       │
+│       ▼  observation (результат інструмента)
+└── результат додається в agent_scratchpad
+</code></div>
 <div class="table-responsive">
     <table class="table table-hover">
         <thead>
-            <th>Проблема</th>
-            <th>Рішення</th>
             <th>Компонент LangChain</th>
+            <th>Роль</th>
+            <th>Де з'являється</th>
         </thead>
         <tbody>
                 <tr>
-                    <td><b>Модель не бачить попередніх реплік</b></td>
-                    <td>Підставити історію в промпт відповіді</td>
-                    <td><b>MessagesPlaceholder</b></td>
+                    <td><b>ChatOpenAI</b></td>
+                    <td>Модель, яка приймає рішення та формулює відповідь</td>
+                    <td>Обидва кроки</td>
                 </tr>
                 <tr>
-                    <td><b>Ретрівер шукає за неповним питанням</b></td>
-                    <td>Перед пошуком переформулювати питання з урахуванням історії</td>
-                    <td><b>create_history_aware_retriever</b></td>
+                    <td><b>ChatPromptTemplate</b>, <b>MessagesPlaceholder</b></td>
+                    <td>Промпт з роллю агента, історією чату та «чернеткою» агента</td>
+                    <td>Обидва кроки</td>
                 </tr>
                 <tr>
-                    <td><b>Історію треба десь зберігати між запитами</b></td>
-                    <td>Список повідомлень, який поповнюється після кожної відповіді</td>
+                    <td><b>TavilySearchResults</b></td>
+                    <td>Готовий інструмент пошуку в інтернеті</td>
+                    <td>Крок 1, Крок 2</td>
+                </tr>
+                <tr>
+                    <td><b>@tool</b></td>
+                    <td>Перетворює звичайну Python-функцію на інструмент</td>
+                    <td>Крок 2</td>
+                </tr>
+                <tr>
+                    <td><b>create_openai_functions_agent</b></td>
+                    <td>Агент на основі OpenAI functions API</td>
+                    <td>Крок 1</td>
+                </tr>
+                <tr>
+                    <td><b>create_tool_calling_agent</b></td>
+                    <td>Агент на основі універсального tool calling</td>
+                    <td>Крок 2</td>
+                </tr>
+                <tr>
+                    <td><b>AgentExecutor</b></td>
+                    <td>Цикл виконання: запускає інструменти й повертає результат агенту</td>
+                    <td>Обидва кроки</td>
+                </tr>
+                <tr>
                     <td><b>HumanMessage</b>, <b>AIMessage</b></td>
+                    <td>Повідомлення в історії чату</td>
+                    <td>Обидва кроки</td>
                 </tr>
         </tbody>
     </table>
 </div>
-<h3 class="title"><span>2. З чого починаємо</span></h3>
+<h3 class="title"><span>2. Підготовка середовища</span></h3>
 <p>
-    Ця стаття продовжує
-    <a href="https://byte93.pythonanywhere.com/en/articles/articles/rag-sistema-v-langchain">RAG-систему в
-    LangChain</a>. Там описано встановлення залежностей, налаштування ключа OpenAI, функції
-    <b>get_document_from_url</b> і <b>create_vector_database</b>, а також ланцюжки
-    <b>create_stuff_documents_chain</b> і <b>create_retrieval_chain</b>. Усе це ми використовуємо без змін,
-    тож якщо ви ще не будували RAG-систему, почніть із тієї статті.
-</p>
-<p>
-    До імпортів із RAG-системи додаються лише ті, що потрібні для історії чату:
+    Встановіть залежності. Як і готові RAG-ланцюжки, <b>AgentExecutor</b> та функції
+    <b>create_*_agent</b> починаючи з LangChain 1.0 переїхали в пакет <b>langchain-classic</b> (модуль
+    <b>langchain_classic</b>).
 </p>
 <div class="code"><code>
-<span class="blue">from</span> langchain_classic.chains.history_aware_retriever <span class="blue">import</span> (
-    create_history_aware_retriever,
-)
+pip install langchain langchain-classic langchain-community langchain-openai python-dotenv
+</code></div>
+<p>
+    Окрім ключа OpenAI нам знадобиться ключ <b>Tavily</b>. Це пошуковий API, створений спеціально для LLM:
+    замість HTML-сторінок він повертає короткі текстові витяги з них. Ключ можна отримати на
+    <b>tavily.com</b>, там є безкоштовний ліміт запитів. Обидва ключі зберігаємо у файлі <b>.env</b> у корені
+    проєкту:
+</p>
+<div class="code"><code>
+OPENAI_API_KEY=sk-...
+TAVILY_API_KEY=tvly-...
+</code></div>
+<p>
+    Обидва приклади нижче починаються з однакового блоку, який завантажує ключі й зупиняє програму, якщо
+    ключа OpenAI немає:
+</p>
+<div class="code"><code>
+<span class="blue">import</span> os
+<span class="blue">from</span> dotenv <span class="blue">import</span> load_dotenv
+
+<span class="green"># Load environment variables from .env file</span>
+load_dotenv()
+
+api_key = os.getenv(<span class="red">"OPENAI_API_KEY"</span>)
+TAVILY_API_KEY = os.getenv(<span class="red">"TAVILY_API_KEY"</span>)
+
+<span class="blue">if not</span> api_key:
+    <span class="blue">raise</span> ValueError(<span class="red">"API key not found. Make sure .env file is set correctly."</span>)
+</code></div>
+<h3 class="title"><span>3. Крок 1: агент з пошуком в інтернеті</span></h3>
+<p>
+    Мовна модель знає лише те, що було в її навчальних даних. Про нову версію бібліотеки чи вчорашні новини
+    вона або нічого не скаже, або вигадає відповідь. Дамо агенту пошук в інтернеті, і нехай він сам вирішує,
+    коли ним користуватися. Ось повна програма першого кроку:
+</p>
+<div class="code"><code>
+<span class="blue">from</span> langchain_classic.agents <span class="blue">import</span> AgentExecutor, create_openai_functions_agent
+<span class="blue">from</span> langchain_community.tools.tavily_search <span class="blue">import</span> TavilySearchResults
 <span class="blue">from</span> langchain_core.messages <span class="blue">import</span> AIMessage, HumanMessage
 <span class="blue">from</span> langchain_core.prompts <span class="blue">import</span> ChatPromptTemplate, MessagesPlaceholder
-</code></div>
-<h3 class="title"><span>3. Як LangChain представляє історію чату</span></h3>
-<p>
-    Історія чату в LangChain — це звичайний Python-список <b>повідомлень</b>. Кожне повідомлення має роль, яка
-    каже моделі, хто його автор:
-</p>
-<div class="table-responsive">
-    <table class="table table-hover">
-        <thead>
-            <th>Клас</th>
-            <th>Роль у промпті</th>
-            <th>Що містить</th>
-        </thead>
-        <tbody>
-                <tr>
-                    <td><b>SystemMessage</b></td>
-                    <td><b>"system"</b></td>
-                    <td>Інструкції для моделі: роль, правила, контекст</td>
-                </tr>
-                <tr>
-                    <td><b>HumanMessage</b></td>
-                    <td><b>"human"</b></td>
-                    <td>Репліку користувача</td>
-                </tr>
-                <tr>
-                    <td><b>AIMessage</b></td>
-                    <td><b>"ai"</b></td>
-                    <td>Відповідь моделі</td>
-                </tr>
-        </tbody>
-    </table>
-</div>
-<div class="code"><code>
-<span class="blue">from</span> langchain_core.messages <span class="blue">import</span> AIMessage, HumanMessage
+<span class="blue">from</span> langchain_openai <span class="blue">import</span> ChatOpenAI
 
-chat_history = [
-    HumanMessage(content=<span class="red">"Що таке threading?"</span>),
-    AIMessage(content=<span class="red">"Threading — це модуль Python, який дозволяє запускати кілька потоків..."</span>),
-]
-</code></div>
-<p>
-    Чат-моделі на кшталт <b>ChatOpenAI</b> приймають саме список повідомлень з ролями. Тому історія не
-    склеюється в один великий рядок, а передається як окремі повідомлення, і модель чітко розрізняє, що
-    казав користувач, а що вона відповіла сама.
-</p>
-<h3 class="title"><span>4. Крок 1: MessagesPlaceholder у промпті відповіді</span></h3>
-<p>
-    У попередній статті промпт створювався через <b>ChatPromptTemplate.from_template</b> з одного рядка.
-    Тепер нам потрібно кілька повідомлень різних ролей, тому використовуємо
-    <b>ChatPromptTemplate.from_messages</b>, а між системним повідомленням і питанням ставимо
-    <b>MessagesPlaceholder</b>:
-</p>
-<div class="code"><code>
-model = ChatOpenAI(api_key=api_key, model=<span class="red">"gpt-5.5"</span>, temperature=<span class="red">0</span>)
 
-prompt = ChatPromptTemplate.from_messages([
-    (<span class="red">"system"</span>, <span class="red">"Answer the user's question based on the context: {context}"</span>),
-    MessagesPlaceholder(variable_name=<span class="red">"chat_history"</span>),
-    (<span class="red">"human"</span>, <span class="red">"{input}"</span>),
-])
-
-<span class="green"># Create output parser</span>
-parser = StrOutputParser()
-chain = create_stuff_documents_chain(
-    llm=model,
-    prompt=prompt,
-    document_variable_name=<span class="red">"context"</span>,
-    output_parser=parser,
-)
-</code></div>
-<ul>
-    <li>
-        <b>("system", "... {context}")</b> — системне повідомлення. Змінну <b>{context}</b>, як і раніше,
-        заповнює <b>create_stuff_documents_chain</b> текстом знайдених чанків.
-    </li>
-    <li>
-        <b>MessagesPlaceholder(variable_name="chat_history")</b> — не повідомлення, а «слот». Під час виклику
-        він замінюється всіма повідомленнями зі списку, переданого під ключем <b>chat_history</b>: нулем, якщо
-        список порожній, або десятьма, якщо їх там десять.
-    </li>
-    <li>
-        <b>("human", "{input}")</b> — поточне питання. Воно завжди стоїть останнім, тож модель розуміє, на що
-        саме треба відповісти зараз.
-    </li>
-</ul>
-<p>
-    Сам ланцюжок <b>create_stuff_documents_chain</b> не змінився, змінився лише промпт. Ось що тепер бачить
-    модель на другому питанні:
-</p>
-<div class="code"><code>
-System: Answer the user's question based on the context: &lt;текст знайдених чанків&gt;
-Human: Що таке threading?
-AI: Threading — це модуль Python, який дозволяє запускати кілька потоків...
-Human: Наведи приклад його використання
-</code></div>
-<p>
-    Тепер «його» має значення: модель бачить попередній обмін репліками і розуміє, що йдеться про threading.
-</p>
-<h4 class="title"><span>Проблема: правильна історія, неправильні документи</span></h4>
-<p>
-    Модель бачить історію, але <b>{context}</b> усе ще заповнює звичайний ретрівер, який шукав за рядком
-    «Наведи приклад його використання». Відповідь не може бути кращою за знайдені чанки: якщо в них немає
-    прикладів коду з threading, модель або відповість загальними словами, або почне вигадувати. Отже,
-    історію треба врахувати ще й під час пошуку.
-</p>
-<h3 class="title"><span>5. Крок 2: create_history_aware_retriever</span></h3>
-<p>
-    Ідея проста: перед пошуком попросимо LLM переписати останнє питання на самодостатній пошуковий запит з
-    урахуванням історії. Наприклад, з «Наведи приклад його використання» модель зробить щось на кшталт
-    «приклад використання модуля threading у Python». За таким запитом FAISS знайде потрібні чанки.
-</p>
-<div class="code"><code>
-retriever = vector_database.as_retriever(search_kwargs={<span class="red">"k"</span>: <span class="red">3</span>})
-
-retriever_prompt = ChatPromptTemplate.from_messages([
-    MessagesPlaceholder(variable_name=<span class="red">"chat_history"</span>),
-    (<span class="red">"human"</span>, <span class="red">"{input}"</span>),
-    (<span class="red">"human"</span>, <span class="red">"Given the above conversation, generate a search query to look up in order to get information relevant to the conversation."</span>),
-])
-
-history_aware_retriever = create_history_aware_retriever(
-    llm=model, retriever=retriever, prompt=retriever_prompt
-)
-</code></div>
-<ul>
-    <li>
-        <b>search_kwargs={"k": 3}</b>: ретрівер повертає 3 найближчі чанки замість стандартних 4.
-    </li>
-    <li>
-        У <b>retriever_prompt</b> немає <b>{context}</b>: на цьому етапі документи ще не знайдені, ми лише
-        формуємо запит для пошуку.
-    </li>
-    <li>
-        Інструкція стоїть <b>після</b> питання окремим повідомленням. Так модель сприймає останнє питання як
-        частину розмови, а останнє повідомлення як завдання: «згенеруй пошуковий запит», а не «дай відповідь».
-    </li>
-</ul>
-<div class="table-responsive">
-    <table class="table table-hover">
-        <thead>
-            <th>Параметр</th>
-            <th>Призначення</th>
-            <th>Примітка</th>
-        </thead>
-        <tbody>
-                <tr>
-                    <td><b>llm</b></td>
-                    <td>Модель, яка переформульовує питання в пошуковий запит</td>
-                    <td>Може бути дешевшою за модель, яка відповідає</td>
-                </tr>
-                <tr>
-                    <td><b>retriever</b></td>
-                    <td>Звичайний ретрівер, який виконає пошук за згенерованим запитом</td>
-                    <td>Наприклад, <b>vector_database.as_retriever()</b></td>
-                </tr>
-                <tr>
-                    <td><b>prompt</b></td>
-                    <td>Шаблон для переформулювання питання</td>
-                    <td>Обов'язково містить змінну <b>{input}</b>, інакше <b>ValueError</b> ще під час створення</td>
-                </tr>
-        </tbody>
-    </table>
-</div>
-<h4 class="title"><span>Що всередині create_history_aware_retriever</span></h4>
-<p>
-    Функція повертає <b>RunnableBranch</b>: розгалуження, яке обирає шлях залежно від того, чи є історія.
-    Спрощено це виглядає так:
-</p>
-<div class="code"><code>
-<span class="blue">from</span> langchain_core.runnables <span class="blue">import</span> RunnableBranch
-
-retrieve_documents = RunnableBranch(
-    (
-        <span class="blue">lambda</span> x: <span class="blue">not</span> x.get(<span class="red">"chat_history"</span>, <span class="blue">False</span>),  <span class="green"># history is empty</span>
-        (<span class="blue">lambda</span> x: x[<span class="red">"input"</span>]) | retriever,             <span class="green"># search by the question as is</span>
-    ),
-    prompt | llm | StrOutputParser() | retriever,       <span class="green"># otherwise: rewrite, then search</span>
-)
-</code></div>
-<ul>
-    <li>
-        <b>Перше питання</b>: історія порожня, тож питання одразу йде в ретрівер без зайвого виклику LLM.
-    </li>
-    <li>
-        <b>Наступні питання</b>: модель генерує пошуковий запит, <b>StrOutputParser</b> перетворює її відповідь
-        на рядок, і цей рядок отримує ретрівер. Тобто на кожне питання тепер припадає <b>два</b> виклики LLM:
-        один для запиту, другий для відповіді.
-    </li>
-    <li>
-        На виході, як і у звичайного ретрівера, список <b>Document</b>. Тому history-aware ретрівер можна
-        поставити туди, де раніше був звичайний.
-    </li>
-</ul>
-<h3 class="title"><span>6. Крок 3: збираємо ланцюжок</span></h3>
-<p>
-    Об'єднуємо обидва кроки у функції <b>create_chain</b>. Порівняно з попередньою статтею змінюються промпт
-    відповіді й ретрівер, який отримує <b>create_retrieval_chain</b>:
-</p>
-<div class="code"><code>
-<span class="blue">def</span> create_chain(vector_database):
-    model = ChatOpenAI(api_key=api_key, model=<span class="red">"gpt-5.5"</span>, temperature=<span class="red">0</span>)
-    <span class="green"># create_retrieval_chain feeds the question in under the key "input",</span>
-    <span class="green"># and fills "context" itself with whatever the retriever returns.</span>
-    prompt = ChatPromptTemplate.from_messages([
-        (<span class="red">"system"</span>, <span class="red">"Answer the user's question based on the context: {context}"</span>),
-        MessagesPlaceholder(variable_name=<span class="red">"chat_history"</span>),
-        (<span class="red">"human"</span>, <span class="red">"{input}"</span>),
-    ])
-
-    <span class="green"># Create output parser</span>
-    parser = StrOutputParser()
-    chain = create_stuff_documents_chain(
-        llm=model,
-        prompt=prompt,
-        document_variable_name=<span class="red">"context"</span>,
-        output_parser=parser,
-    )
-
-    retriever = vector_database.as_retriever(search_kwargs={<span class="red">"k"</span>: <span class="red">3</span>})
-
-    retriever_prompt = ChatPromptTemplate.from_messages([
-        MessagesPlaceholder(variable_name=<span class="red">"chat_history"</span>),
-        (<span class="red">"human"</span>, <span class="red">"{input}"</span>),
-        (<span class="red">"human"</span>, <span class="red">"Given the above conversation, generate a search query to look up in order to get information relevant to the conversation."</span>),
-    ])
-
-    history_aware_retriever = create_history_aware_retriever(
-        llm=model, retriever=retriever, prompt=retriever_prompt
-    )
-
-    retrieval_chain = create_retrieval_chain(
-        retriever=history_aware_retriever,
-        combine_docs_chain=chain,
-    )
-    <span class="blue">return</span> retrieval_chain
-</code></div>
-<h4 class="title"><span>Як історія проходить через create_retrieval_chain</span></h4>
-<p>
-    Є нюанс, через який усе це працює без додаткового коду. Якщо <b>create_retrieval_chain</b> отримує
-    звичайний ретрівер (<b>BaseRetriever</b>), він передає йому лише рядок <b>input</b>. Але history-aware
-    ретрівер — це <b>RunnableBranch</b>, а не <b>BaseRetriever</b>, тому він отримує <b>весь</b> вхідний
-    словник разом із <b>chat_history</b>. Далі <b>RunnablePassthrough.assign</b> зберігає всі ключі словника,
-    тож <b>chat_history</b> доходить і до промпту відповіді:
-</p>
-<div class="code"><code>
-{"input": "Наведи приклад його використання", "chat_history": [...]}
-        │
-        ▼
-history-aware retriever
-   ├── історія порожня ──► пошук за "input" як є
-   └── інакше ──► LLM: "приклад використання threading у Python" ──► пошук
-        │
-        ▼
-3 найближчі чанки ──► "context"
-        │
-        ▼
-create_stuff_documents_chain (system + chat_history + input) ──► "answer"
-        │
-        ▼
-{"input": "...", "chat_history": [...], "context": [Document, ...], "answer": "..."}
-</code></div>
-<h3 class="title"><span>7. Крок 4: цикл чату та збереження історії</span></h3>
-<p>
-    Залишилось зробити сам чат: читати питання з консолі, викликати ланцюжок і після кожної відповіді
-    дописувати обидві репліки в історію.
-</p>
-<div class="code"><code>
-<span class="blue">def</span> process_chat(chain, question, chat_history):
-    <span class="green"># Only the question and the history go in: the retriever picks the relevant chunks itself</span>
-    response = chain.invoke({<span class="red">"input"</span>: question, <span class="red">"chat_history"</span>: chat_history})
-
-    <span class="green"># The result is a dict with "input", "chat_history", "context" (the retrieved chunks) and "answer".</span>
-    <span class="blue">return</span> response[<span class="red">"answer"</span>]
+<span class="blue">def</span> process_chat(agent_executor, input, chat_history):
+    response = agent_executor.invoke({<span class="red">"input"</span>: input, <span class="red">"chat_history"</span>: chat_history})
+    <span class="blue">return</span> response.get(<span class="red">"output"</span>, <span class="red">"Sorry! I haven't information about it("</span>)
 
 
 <span class="blue">if</span> __name__ == <span class="red">"__main__"</span>:
-    <span class="green"># get_document_from_url and create_vector_database come from the RAG article unchanged</span>
-    document_a = get_document_from_url(
-        <span class="red">"https://byte93.pythonanywhere.com/articles/articles/threading"</span>
+    model = ChatOpenAI(api_key=api_key, model=<span class="red">"gpt-5.5"</span>, temperature=<span class="red">0.7</span>)
+
+    agent_prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                <span class="red">"system"</span>,
+                <span class="red">"You are a Senior Python Software Developer, with help junior with mentorship. Your name is Max."</span>,
+            ),
+            MessagesPlaceholder(variable_name=<span class="red">"chat_history"</span>),
+            (<span class="red">"human"</span>, <span class="red">"{input}"</span>),
+            MessagesPlaceholder(variable_name=<span class="red">"agent_scratchpad"</span>),
+        ]
     )
-    vector_database = create_vector_database(document_a)
-    chain = create_chain(vector_database)
+
+    search_on_internet = TavilySearchResults(tavily_api_key=TAVILY_API_KEY)
+
+    agent_tools = [search_on_internet]
+
+    agent = create_openai_functions_agent(
+        llm=model, prompt=agent_prompt, tools=agent_tools
+    )
+
+    agent_executor = AgentExecutor(agent=agent, tools=agent_tools)
 
     chat_history = []
 
@@ -374,117 +186,545 @@ create_stuff_documents_chain (system + chat_history + input) ──► "answer"
         user_input = input(<span class="red">"You: \n "</span>)
         <span class="blue">if</span> user_input == <span class="red">"/exit"</span>:
             <span class="blue">break</span>
-        result = process_chat(chain, user_input, chat_history)
+        result = process_chat(agent_executor, user_input, chat_history)
         chat_history.append(HumanMessage(content=user_input))
         chat_history.append(AIMessage(content=result))
         print(f<span class="red">"AI agent: \n {result}"</span>)
 </code></div>
-<ul>
-    <li>
-        <b>chat_history = []</b> створюється один раз перед циклом і живе, доки працює програма. На першому
-        питанні передається порожній список, і history-aware ретрівер шукає за питанням як є.
-    </li>
-    <li>
-        <b>Порядок має значення</b>: спершу <b>invoke</b>, потім <b>append</b>. Якщо дописати
-        <b>HumanMessage</b> до виклику, поточне питання потрапить у промпт двічі: усередині
-        <b>chat_history</b> і в <b>{input}</b>.
-    </li>
-    <li>
-        <b>Зберігаємо обидві репліки</b>. Без <b>AIMessage</b> модель бачитиме лише питання без власних
-        відповідей і не зможе посилатися на те, що вже казала.
-    </li>
-    <li>
-        Команда <b>/exit</b> завершує цикл.
-    </li>
-</ul>
 <p>
-    Після двох питань історія виглядає так:
+    Розберемо програму по частинах.
 </p>
-<div class="code"><code>
-[
-    HumanMessage(content=<span class="red">"Що таке threading?"</span>),
-    AIMessage(content=<span class="red">"Threading — це модуль Python, який дозволяє..."</span>),
-    HumanMessage(content=<span class="red">"Наведи приклад його використання"</span>),
-    AIMessage(content=<span class="red">"Ось простий приклад із threading.Thread..."</span>),
-]
-</code></div>
+<h4 class="title"><span>Модель і промпт</span></h4>
 <p>
-    Щоб переконатися, що переформулювання працює, тимчасово виведіть <b>response["context"]</b> у
-    <b>process_chat</b>. Якщо на уточнювальне питання ретрівер повертає чанки про threading, history-aware
-    пошук робить свою роботу.
+    Модель <b>ChatOpenAI</b> створюється так само, як і для звичайного ланцюжка. Найцікавіше тут промпт: він
+    складається з чотирьох частин, і лише одну з них ми пишемо як текст.
 </p>
-<h3 class="title"><span>8. Порівняння підходів</span></h3>
 <div class="table-responsive">
     <table class="table table-hover">
         <thead>
-            <th>Варіант</th>
-            <th>Модель бачить історію</th>
-            <th>Пошук враховує історію</th>
-            <th>Викликів LLM на питання</th>
+            <th>Частина промпту</th>
+            <th>Що містить</th>
+            <th>Хто заповнює</th>
         </thead>
         <tbody>
                 <tr>
-                    <td>
-                        <b>RAG без історії</b>
-                        (<a href="https://byte93.pythonanywhere.com/en/articles/articles/rag-sistema-v-langchain">попередня стаття</a>)
-                    </td>
-                    <td>Ні</td>
-                    <td>Ні</td>
-                    <td>1</td>
+                    <td><b>("system", ...)</b></td>
+                    <td>Роль агента: досвідчений Python-розробник і ментор Max</td>
+                    <td>Розробник, один раз</td>
                 </tr>
                 <tr>
-                    <td><b>Лише MessagesPlaceholder</b></td>
-                    <td>Так</td>
-                    <td>Ні</td>
-                    <td>1</td>
+                    <td><b>MessagesPlaceholder("chat_history")</b></td>
+                    <td>Попередні повідомлення діалогу</td>
+                    <td>Ми, при кожному виклику <b>invoke</b></td>
                 </tr>
                 <tr>
-                    <td><b>MessagesPlaceholder + create_history_aware_retriever</b></td>
-                    <td>Так</td>
-                    <td>Так</td>
-                    <td>1 на першому питанні, далі 2</td>
+                    <td><b>("human", "{input}")</b></td>
+                    <td>Поточне питання користувача</td>
+                    <td>Ми, при кожному виклику <b>invoke</b></td>
+                </tr>
+                <tr>
+                    <td><b>MessagesPlaceholder("agent_scratchpad")</b></td>
+                    <td>Виклики інструментів та їхні результати в межах поточного питання</td>
+                    <td><b>AgentExecutor</b>, автоматично</td>
                 </tr>
         </tbody>
     </table>
 </div>
-<h3 class="title"><span>9. Поширені помилки та як їх уникнути</span></h3>
 <ul>
     <li>
-        <b>Не передали chat_history</b>: <b>MessagesPlaceholder</b> за замовчуванням обов'язковий. Виклик
-        <b>chain.invoke({"input": question})</b> закінчиться помилкою
-        <b>KeyError: Input to ChatPromptTemplate is missing variables {'chat_history'}</b>. Передавайте
-        порожній список на першому питанні або створіть слот як
+        <b>MessagesPlaceholder</b> вставляє в промпт не рядок, а <b>список повідомлень</b>, і кожне з них
+        зберігає свою роль (user, assistant, tool). Тому модель бачить історію як справжній діалог, а не як
+        шматок тексту.
+    </li>
+    <li>
+        <b>agent_scratchpad</b> — «чернетка» агента. Сюди потрапляють його власні виклики інструментів і
+        отримані результати. Вона стоїть <b>після</b> питання користувача, тому на кожній ітерації модель
+        бачить: питання → що вона вже зробила → що отримала. Без цієї змінної агент не зміг би
+        працювати, тому <b>create_openai_functions_agent</b> перевіряє її наявність і кидає <b>ValueError</b>,
+        якщо її немає.
+    </li>
+</ul>
+<h4 class="title"><span>Інструмент: пошук через Tavily</span></h4>
+<div class="code"><code>
+search_on_internet = TavilySearchResults(tavily_api_key=TAVILY_API_KEY)
+
+agent_tools = [search_on_internet]
+</code></div>
+<p>
+    Модель не бачить коду інструмента. Вона знає про нього лише три речі: <b>назву</b>, <b>опис</b> та
+    <b>схему аргументів</b>. Саме за ними вона вирішує, чи варто викликати інструмент. У
+    <b>TavilySearchResults</b> вони такі:
+</p>
+<ul>
+    <li><b>Назва</b>: <b>tavily_search_results_json</b>.</li>
+    <li>
+        <b>Опис</b>: «A search engine optimized for comprehensive, accurate, and trusted results. Useful for
+        when you need to answer questions about current events. Input should be a search query.»
+    </li>
+    <li><b>Аргументи</b>: один рядок <b>query</b> — пошуковий запит, який модель формулює сама.</li>
+</ul>
+<p>
+    За замовчуванням інструмент повертає 5 результатів (<b>max_results=5</b>), у кожному є <b>url</b> та
+    <b>content</b> — витяг тексту зі сторінки.
+</p>
+<h4 class="title"><span>Створення агента: create_openai_functions_agent</span></h4>
+<div class="code"><code>
+agent = create_openai_functions_agent(
+    llm=model, prompt=agent_prompt, tools=agent_tools
+)
+</code></div>
+<p>
+    Ця функція не створює нічого магічного: вона повертає звичайний LCEL-ланцюжок. Спрощено її код
+    виглядає так:
+</p>
+<div class="code"><code>
+llm_with_tools = llm.bind(functions=[convert_to_openai_function(t) <span class="blue">for</span> t <span class="blue">in</span> tools])
+
+agent = (
+    RunnablePassthrough.assign(
+        agent_scratchpad=<span class="blue">lambda</span> x: format_to_openai_function_messages(x[<span class="red">"intermediate_steps"</span>]),
+    )
+    | prompt
+    | llm_with_tools
+    | OpenAIFunctionsAgentOutputParser()
+)
+</code></div>
+<ul>
+    <li>
+        <b>intermediate_steps</b> — список пар <b>(AgentAction, observation)</b>, який веде
+        <b>AgentExecutor</b>. Функція <b>format_to_openai_function_messages</b> перетворює ці пари на
+        повідомлення: <b>AIMessage</b> з викликом функції та <b>FunctionMessage</b> з її результатом. Саме вони
+        й потрапляють в <b>agent_scratchpad</b>.
+    </li>
+    <li>
+        <b>llm.bind(functions=[...])</b> — до кожного запиту в OpenAI додається JSON-схема всіх інструментів.
+    </li>
+    <li>
+        <b>OpenAIFunctionsAgentOutputParser</b> дивиться на відповідь моделі: якщо в ній є
+        <b>function_call</b>, повертає <b>AgentAction</b>; якщо там звичайний текст, повертає
+        <b>AgentFinish</b>.
+    </li>
+</ul>
+<h4 class="title"><span>AgentExecutor: цикл виконання</span></h4>
+<div class="code"><code>
+agent_executor = AgentExecutor(agent=agent, tools=agent_tools)
+</code></div>
+<p>
+    Зверніть увагу: список інструментів передається двічі. Агенту потрібні лише їхні <b>описи</b>, щоб
+    показати їх моделі. Виконавцю потрібні самі <b>об'єкти</b>, щоб їх запускати: з <b>AgentAction</b> він
+    бере назву інструмента, знаходить його в списку <b>tools</b> і викликає з аргументами від моделі.
+    Основні параметри <b>AgentExecutor</b>:
+</p>
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead>
+            <th>Параметр</th>
+            <th>Призначення</th>
+            <th>За замовчуванням</th>
+        </thead>
+        <tbody>
+                <tr>
+                    <td><b>max_iterations</b></td>
+                    <td>Максимальна кількість кроків «агент → інструмент» для одного питання</td>
+                    <td><b>15</b></td>
+                </tr>
+                <tr>
+                    <td><b>max_execution_time</b></td>
+                    <td>Ліміт часу на одне питання в секундах</td>
+                    <td><b>None</b> (без ліміту)</td>
+                </tr>
+                <tr>
+                    <td><b>early_stopping_method</b></td>
+                    <td>
+                        Що робити при досягненні ліміту. <b>"force"</b> повертає рядок
+                        <b>"Agent stopped due to iteration limit or time limit."</b>
+                    </td>
+                    <td><b>"force"</b></td>
+                </tr>
+                <tr>
+                    <td><b>handle_parsing_errors</b></td>
+                    <td>Повертати помилку парсингу відповіді моделі назад агенту замість винятку</td>
+                    <td><b>False</b></td>
+                </tr>
+                <tr>
+                    <td><b>return_intermediate_steps</b></td>
+                    <td>Додати в результат список проміжних кроків</td>
+                    <td><b>False</b></td>
+                </tr>
+                <tr>
+                    <td><b>verbose</b></td>
+                    <td>Друкувати в консоль кожен крок агента</td>
+                    <td><b>False</b></td>
+                </tr>
+        </tbody>
+    </table>
+</div>
+<h4 class="title"><span>Чат з пам'яттю</span></h4>
+<p>
+    Функція <b>process_chat</b> викликає виконавця та дістає з результату поле <b>output</b>. Сам результат —
+    це словник з ключами <b>input</b>, <b>chat_history</b> та <b>output</b>. Після кожної відповіді ми
+    додаємо в <b>chat_history</b> дві репліки: <b>HumanMessage</b> з питанням і <b>AIMessage</b> з
+    відповіддю. Тому на наступному кроці агент бачить весь діалог, і уточнення на кшталт «а як це зробити
+    асинхронно?» він зрозуміє правильно.
+</p>
+<ul>
+    <li>
+        В історію потрапляють лише питання та <b>фінальні</b> відповіді. Виклики інструментів і результати
+        пошуку живуть в <b>agent_scratchpad</b> тільки в межах одного <b>invoke</b>. Отже, на наступне питання
+        агент пам'ятає не сирі результати пошуку, а лише те, що сам написав у відповіді.
+    </li>
+    <li>
+        Запасний текст у <b>response.get("output", ...)</b> на практиці не з'являється: ключ <b>output</b> є в
+        результаті завжди. Навіть коли агент вичерпав <b>max_iterations</b>, виконавець повертає в
+        <b>output</b> повідомлення про зупинку.
+    </li>
+</ul>
+<p>
+    Схематично один хід діалогу виглядає так (рядки у квадратних дужках — внутрішні кроки, які користувач
+    не бачить):
+</p>
+<div class="code"><code>
+You:
+ Яка остання стабільна версія Python?
+
+  [агент]     AIMessage(function_call: tavily_search_results_json, {"query": "latest stable Python version"})
+  [executor]  запускає пошук ─► 5 результатів (url + content)
+  [агент]     бачить результати в agent_scratchpad ─► AgentFinish
+
+AI agent:
+ Остання стабільна версія Python — ...
+</code></div>
+<p>
+    На питання «Що таке декоратор у Python?» агент, найімовірніше, відповість одразу, без пошуку: ці знання
+    в моделі вже є. Рішення, чи потрібен інструмент, приймає модель, а не ми.
+</p>
+<h3 class="title"><span>4. Крок 2: власний інструмент і create_tool_calling_agent</span></h3>
+<p>
+    Готових інструментів у LangChain багато, але найкорисніші зазвичай ті, які ви пишете самі: запит до
+    вашої бази даних, виклик внутрішнього API, перевірка статусу замовлення. Покажемо це на простому прикладі
+    — калькуляторі. Мовні моделі бачать числа як токени, а не як числа, тому в арифметиці з довгими числами
+    можуть помилятися. Калькулятор дає точний результат.
+</p>
+<h4 class="title"><span>Декоратор @tool</span></h4>
+<div class="code"><code>
+<span class="blue">from</span> enum <span class="blue">import</span> Enum
+
+<span class="blue">from</span> langchain_core.tools <span class="blue">import</span> tool
+
+
+<span class="blue">class</span> OperationEnum(Enum):
+    PLUSS = <span class="red">"+"</span>
+    MINUS = <span class="red">"-"</span>
+    MULTIPLICATION = <span class="red">"*"</span>
+    DIVISION = <span class="red">"/"</span>
+
+
+<span class="blue">@tool</span>
+<span class="blue">def</span> calculation(
+    first_operator: float, second_operator: float, operation: OperationEnum
+) -&gt; float:
+    <span class="red">"""
+        Perform simple mathematical operations (+, -, *, /) on two numbers.
+
+    Args:
+        first_operator (float): First operator for the operation
+        second_operator (float): Second operator for the operation
+        operation (OperationEnum): The mathematical operation to perform
+
+    Returns:
+        float: The result of the mathematical operation
+    """</span>
+    print(<span class="red">"Making a calculation..."</span>)
+    <span class="blue">if</span> operation == OperationEnum.PLUSS:
+        <span class="blue">return</span> first_operator + second_operator
+    <span class="blue">elif</span> operation == OperationEnum.MINUS:
+        <span class="blue">return</span> first_operator - second_operator
+    <span class="blue">elif</span> operation == OperationEnum.MULTIPLICATION:
+        <span class="blue">return</span> first_operator * second_operator
+    <span class="blue">else</span>:
+        <span class="blue">return</span> first_operator / second_operator
+</code></div>
+<p>
+    Декоратор <b>@tool</b> перетворює функцію на об'єкт <b>StructuredTool</b> і бере з неї все, що потрібно
+    моделі:
+</p>
+<ul>
+    <li><b>Назва</b> — ім'я функції: <b>calculation</b>.</li>
+    <li>
+        <b>Опис</b> — docstring повністю, разом із секціями <b>Args</b> та <b>Returns</b>. Це єдина
+        «інструкція», яку модель отримає, тому docstring тут пишеться не стільки для колег, скільки для LLM.
+    </li>
+    <li>
+        <b>Схема аргументів</b> — з анотацій типів: <b>float</b> стає <b>"number"</b>, а
+        <b>OperationEnum</b> — рядком з переліком допустимих значень. Модель фізично не зможе передати
+        <b>"^"</b> чи <b>"plus"</b>.
+    </li>
+    <li>
+        <b>print("Making a calculation...")</b> — найпростіший спосіб побачити в консолі, що агент справді
+        викликав інструмент, а не порахував «у голові».
+    </li>
+</ul>
+<p>
+    Ось JSON-схема, яку LangChain надсилає моделі (опис скорочено):
+</p>
+<div class="code"><code>
+{
+  "name": "calculation",
+  "description": "Perform simple mathematical operations (+, -, *, /) on two numbers. ...",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "first_operator": {"type": "number"},
+      "second_operator": {"type": "number"},
+      "operation": {"type": "string", "enum": ["+", "-", "*", "/"]}
+    },
+    "required": ["first_operator", "second_operator", "operation"]
+  }
+}
+</code></div>
+<p>
+    Модель передає <b>"operation": "*"</b> звичайним рядком. Перед викликом функції LangChain перевіряє
+    аргументи через Pydantic-схему й перетворює <b>"*"</b> на <b>OperationEnum.MULTIPLICATION</b>. Саме тому
+    всередині функції працює порівняння <b>operation == OperationEnum.PLUSS</b>. Неприпустиме значення,
+    наприклад <b>"^"</b>, викличе <b>ValidationError</b> ще до запуску функції.
+</p>
+<p>
+    Інструмент — це <b>Runnable</b>, тож його можна перевірити окремо, без моделі й без витрат на API:
+</p>
+<div class="code"><code>
+print(calculation.invoke({<span class="red">"first_operator"</span>: <span class="red">12</span>, <span class="red">"second_operator"</span>: <span class="red">3</span>, <span class="red">"operation"</span>: <span class="red">"*"</span>}))
+
+<span class="green"># Making a calculation...</span>
+<span class="green"># 36.0</span>
+</code></div>
+<h4 class="title"><span>Підключаємо інструмент до агента</span></h4>
+<p>
+    Порівняно з першим кроком змінюються лише імпорт, список інструментів і функція створення агента.
+    Промпт, <b>AgentExecutor</b> та цикл чату залишаються без змін:
+</p>
+<div class="code"><code>
+<span class="blue">from</span> langchain_classic.agents <span class="blue">import</span> AgentExecutor, create_tool_calling_agent
+
+<span class="green"># agent_tools = [search_on_internet]</span>
+agent_tools = [search_on_internet, calculation]
+
+<span class="green"># agent = create_openai_functions_agent(...)</span>
+agent = create_tool_calling_agent(
+    llm=model, prompt=agent_prompt, tools=agent_tools
+)
+
+agent_executor = AgentExecutor(agent=agent, tools=agent_tools)
+</code></div>
+<p>
+    Тепер у агента два інструменти, і він може комбінувати їх в одній відповіді: спочатку знайти число в
+    інтернеті, а потім порахувати щось на його основі.
+</p>
+<h4 class="title"><span>Чим create_tool_calling_agent відрізняється</span></h4>
+<p>
+    Зовні це та сама функція з тими самими аргументами. Різниця всередині:
+</p>
+<div class="code"><code>
+llm_with_tools = llm.bind_tools(tools)
+
+agent = (
+    RunnablePassthrough.assign(
+        agent_scratchpad=<span class="blue">lambda</span> x: format_to_tool_messages(x[<span class="red">"intermediate_steps"</span>]),
+    )
+    | prompt
+    | llm_with_tools
+    | ToolsAgentOutputParser()
+)
+</code></div>
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead>
+            <th></th>
+            <th>create_openai_functions_agent</th>
+            <th>create_tool_calling_agent</th>
+        </thead>
+        <tbody>
+                <tr>
+                    <td><b>Прив'язка інструментів</b></td>
+                    <td><b>llm.bind(functions=[...])</b></td>
+                    <td><b>llm.bind_tools(tools)</b></td>
+                </tr>
+                <tr>
+                    <td><b>Формат OpenAI API</b></td>
+                    <td><b>functions</b> / <b>function_call</b> (застарілий)</td>
+                    <td><b>tools</b> / <b>tool_calls</b></td>
+                </tr>
+                <tr>
+                    <td><b>Підтримувані моделі</b></td>
+                    <td>Лише OpenAI та сумісні з ним API</td>
+                    <td>Будь-яка модель з методом <b>bind_tools</b>: OpenAI, Anthropic, Gemini, Mistral тощо</td>
+                </tr>
+                <tr>
+                    <td><b>Викликів інструментів за один крок</b></td>
+                    <td>Один</td>
+                    <td>Кілька паралельно</td>
+                </tr>
+                <tr>
+                    <td><b>Повідомлення в agent_scratchpad</b></td>
+                    <td><b>AIMessage</b> + <b>FunctionMessage</b></td>
+                    <td><b>AIMessage</b> + <b>ToolMessage</b> з <b>tool_call_id</b></td>
+                </tr>
+                <tr>
+                    <td><b>Парсер відповіді</b></td>
+                    <td><b>OpenAIFunctionsAgentOutputParser</b></td>
+                    <td><b>ToolsAgentOutputParser</b></td>
+                </tr>
+        </tbody>
+    </table>
+</div>
+<p>
+    Головна практична перевага — <b>паралельні виклики</b>. Якщо попросити агента порахувати два вирази,
+    модель поверне обидва виклики в одному повідомленні, а виконавець запустить обидва, перш ніж знову
+    звернутися до моделі. Схематично:
+</p>
+<div class="code"><code>
+You:
+ Порахуй 128 * 47 і 1024 / 16
+
+  [агент]     AIMessage(tool_calls=[
+                  calculation {"first_operator": 128, "second_operator": 47, "operation": "*"},
+                  calculation {"first_operator": 1024, "second_operator": 16, "operation": "/"},
+              ])
+Making a calculation...
+Making a calculation...
+  [executor]  ToolMessage(6016.0), ToolMessage(64.0)
+  [агент]     AgentFinish
+
+AI agent:
+ 128 * 47 = 6016, а 1024 / 16 = 64.
+</code></div>
+<h3 class="title"><span>5. Як подивитися, що робить агент</span></h3>
+<p>
+    Поки агент працює правильно, внутрішні кроки не цікаві. Але коли він відповідає дивно, першим ділом
+    треба побачити, які інструменти він викликав і що отримав. Для цього в <b>AgentExecutor</b> є два
+    параметри:
+</p>
+<div class="code"><code>
+agent_executor = AgentExecutor(
+    agent=agent,
+    tools=agent_tools,
+    verbose=<span class="blue">True</span>,
+    return_intermediate_steps=<span class="blue">True</span>,
+)
+
+response = agent_executor.invoke({<span class="red">"input"</span>: <span class="red">"Скільки буде 128 * 47?"</span>, <span class="red">"chat_history"</span>: []})
+
+<span class="blue">for</span> action, observation <span class="blue">in</span> response[<span class="red">"intermediate_steps"</span>]:
+    print(f<span class="red">"Tool: {action.tool}"</span>)
+    print(f<span class="red">"Args: {action.tool_input}"</span>)
+    print(f<span class="red">"Result: {observation}"</span>)
+</code></div>
+<ul>
+    <li>
+        <b>verbose=True</b> друкує в консоль кожен крок: який інструмент викликано, з якими аргументами і
+        що він повернув.
+    </li>
+    <li>
+        <b>return_intermediate_steps=True</b> додає в результат ключ <b>intermediate_steps</b> — ті самі пари
+        <b>(AgentAction, observation)</b>, з яких будується <b>agent_scratchpad</b>. Їх можна логувати або
+        показувати користувачу як джерела відповіді.
+    </li>
+</ul>
+<h3 class="title"><span>6. Поширені помилки та як їх уникнути</span></h3>
+<ul>
+    <li>
+        <b>Промпт без agent_scratchpad</b>: обидві функції перевіряють цю змінну.
+        <b>create_openai_functions_agent</b> кидає
+        <b>ValueError: Prompt must have input variable `agent_scratchpad`</b>, а
+        <b>create_tool_calling_agent</b> —
+        <b>ValueError: Prompt missing required variables: {'agent_scratchpad'}</b>. Додайте
+        <b>MessagesPlaceholder(variable_name="agent_scratchpad")</b> після повідомлення користувача.
+    </li>
+    <li>
+        <b>Не передали chat_history</b>: якщо викликати <b>invoke</b> лише з <b>input</b>, ви отримаєте
+        <b>KeyError: Input to ChatPromptTemplate is missing variables {'chat_history'}</b>. На першому кроці
+        передавайте порожній список <b>[]</b>, як у нашому циклі, або зробіть плейсхолдер необов'язковим:
         <b>MessagesPlaceholder(variable_name="chat_history", optional=True)</b>.
     </li>
     <li>
-        <b>Різні назви змінної</b>: <b>variable_name</b> в обох промптах і ключ у <b>invoke</b> мають
-        збігатися. Якщо в одному промпті <b>chat_history</b>, а в іншому <b>history</b>, ланцюжок упаде з
-        тим самим <b>KeyError</b>.
+        <b>Виняток в інструменті зупиняє агента</b>: виклик <b>calculation</b> з діленням на нуль кидає
+        <b>ZeroDivisionError</b>, і разом з ним падає весь <b>AgentExecutor</b>, а користувач бачить traceback.
+        Кидайте <b>ToolException</b> і вмикайте <b>handle_tool_error</b>. Тоді текст помилки повернеться моделі
+        як результат інструмента, і вона зможе пояснити користувачу, що пішло не так:
+<div class="code"><code>
+<span class="blue">from</span> langchain_core.tools <span class="blue">import</span> ToolException, tool
+
+
+<span class="blue">@tool</span>
+<span class="blue">def</span> calculation(
+    first_operator: float, second_operator: float, operation: OperationEnum
+) -&gt; float:
+    <span class="red">"""Perform simple mathematical operations (+, -, *, /) on two numbers."""</span>
+    <span class="blue">if</span> operation == OperationEnum.DIVISION <span class="blue">and</span> second_operator == <span class="red">0</span>:
+        <span class="blue">raise</span> ToolException(<span class="red">"Division by zero is not allowed"</span>)
+    ...
+
+
+calculation.handle_tool_error = <span class="blue">True</span>
+</code></div>
     </li>
     <li>
-        <b>Історія як рядок</b>: <b>MessagesPlaceholder</b> чекає список повідомлень. Якщо передати рядок, ви
-        отримаєте <b>ValueError: variable chat_history should be a list of base messages</b>.
+        <b>Невдалий опис інструмента</b>: модель обирає інструмент лише за назвою та описом. З docstring
+        <b>"Calculate"</b> вона може не здогадатися, коли інструмент потрібен і що означає кожен аргумент.
+        Пишіть, що робить інструмент і коли його використовувати. З <b>@tool(parse_docstring=True)</b> опис
+        кожного аргументу з секції <b>Args</b> потрапить у JSON-схему окремо від загального опису. Для цього
+        docstring має бути у Google-стилі без типів у дужках:
+<div class="code"><code>
+<span class="blue">@tool</span>(parse_docstring=<span class="blue">True</span>)
+<span class="blue">def</span> calculation(
+    first_operator: float, second_operator: float, operation: OperationEnum
+) -&gt; float:
+    <span class="red">"""Perform simple mathematical operations (+, -, *, /) on two numbers.
+
+    Args:
+        first_operator: First operand of the operation
+        second_operator: Second operand of the operation
+        operation: The mathematical operation to perform
+    """</span>
+</code></div>
     </li>
     <li>
-        <b>Історія росте без обмежень</b>: кожне повідомлення історії відправляється в модель на кожному
-        питанні, причому двічі (для переформулювання й для відповіді). Довгий діалог з часом не вміститься в
-        контекстне вікно, а кожен запит дорожчатиме. Обмежте історію останніми повідомленнями:
-        <b>MessagesPlaceholder(variable_name="chat_history", n_messages=10)</b> або
-        <b>chat_history = chat_history[-10:]</b>. Парне число зберігає пари «питання–відповідь». Для обрізання
-        за кількістю токенів є <b>trim_messages</b> з <b>langchain_core.messages</b>.
+        <b>Застарілий TavilySearchResults</b>: при створенні інструмента з'являється
+        <b>LangChainDeprecationWarning</b>. Новий варіант живе в окремому пакеті: <b>pip install
+        langchain-tavily</b>, а потім <b>from langchain_tavily import TavilySearch</b> і
+        <b>TavilySearch(max_results=5)</b>. Ключ він читає зі змінної середовища <b>TAVILY_API_KEY</b>.
     </li>
     <li>
-        <b>Історія живе лише в пам'яті</b>: після перезапуску скрипта розмова зникає, а один список на всю
-        програму не підходить для кількох користувачів. У реальному застосунку зберігайте історію в базі даних
-        окремо для кожної сесії, наприклад через <b>SQLChatMessageHistory</b> з
-        <b>langchain_community.chat_message_histories</b>.
-    </li>
-    <li>
-        <b>Модель відповідає замість того, щоб генерувати запит</b>: якщо інструкція в <b>retriever_prompt</b>
-        розмита, модель може видати повну відповідь, і ретрівер шукатиме за довгим текстом. Формулюйте
-        інструкцію чітко й додайте, що потрібно повернути лише пошуковий запит без пояснень.
+        <b>Історія росте безкінечно</b>: кожен хід додає в <b>chat_history</b> два повідомлення, і всі вони
+        відправляються моделі з кожним запитом. Довгий діалог стає повільнішим і дорожчим. Найпростіше
+        рішення — передавати лише останні повідомлення:
+        <b>process_chat(agent_executor, user_input, chat_history[-10:])</b>.
     </li>
 </ul>
+<h3 class="title"><span>7. Що далі: create_agent у LangChain 1.0</span></h3>
+<p>
+    Починаючи з LangChain 1.0, <b>AgentExecutor</b> та функції <b>create_*_agent</b> переїхали в
+    <b>langchain-classic</b> і підтримуються для сумісності. Новий стандартний спосіб — функція
+    <b>create_agent</b> з <b>langchain.agents</b>, побудована на LangGraph. Ідеї залишаються тими самими:
+    модель, інструменти, системний промпт і цикл «виклик інструмента → результат → наступне рішення». Наші
+    інструменти підходять без змін:
+</p>
+<div class="code"><code>
+<span class="blue">from</span> langchain.agents <span class="blue">import</span> create_agent
+
+agent = create_agent(
+    model=model,
+    tools=[search_on_internet, calculation],
+    system_prompt=<span class="red">"You are a Senior Python Software Developer, with help junior with mentorship. Your name is Max."</span>,
+)
+
+result = agent.invoke({<span class="red">"messages"</span>: [{<span class="red">"role"</span>: <span class="red">"user"</span>, <span class="red">"content"</span>: <span class="red">"Скільки буде 128 * 47?"</span>}]})
+print(result[<span class="red">"messages"</span>][-<span class="red">1</span>].content)
+</code></div>
+<p>
+    Тут немає окремих <b>chat_history</b> та <b>agent_scratchpad</b>: уся історія, включно з викликами
+    інструментів, зберігається в одному списку <b>messages</b>. Але розуміння того, як агент працює
+    всередині <b>AgentExecutor</b>, допоможе розібратися і з LangGraph.
+</p>
 
 
 
